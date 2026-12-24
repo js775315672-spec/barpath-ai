@@ -1,0 +1,124 @@
+{
+  "packageVersion": "0.10.35",
+  "generatedAt": "2026-12-24T01:55:24.000Z",
+  "chunkSizeBytes": 2097152,
+  "assets": {
+    "vision_wasm_internal.js": {
+      "type": "js",
+      "totalBytes": 322044,
+      "sha256": "e7fd9858e8e8f221d9b96eddc11f8e077f263e0b7bbd79d3cbe882b134274f8c",
+      "file": "vision_wasm_internal.js",
+      "parts": [
+        {
+          "file": "vision_wasm_internal.js",
+          "bytes": 322044,
+          "sha256": "e7fd9858e8e8f221d9b96eddc11f8e077f263e0b7bbd79d3cbe882b134274f8c"
+        }
+      ]
+    },
+    "vision_wasm_nosimd_internal.js": {
+      "type": "js",
+      "totalBytes": 321847,
+      "sha256": "438d1fe8ff7f4d946025bc211c291543c037d8a3785ed4eee60f1f521b236296",
+      "file": "vision_wasm_nosimd_internal.js",
+      "parts": [
+        {
+          "file": "vision_wasm_nosimd_internal.js",
+          "bytes": 321847,
+          "sha256": "438d1fe8ff7f4d946025bc211c291543c037d8a3785ed4eee60f1f521b236296"
+        }
+      ]
+    },
+    "vision_wasm_internal.wasm": {
+      "type": "wasm",
+      "totalBytes": 11153617,
+      "sha256": "6a5c64584c2ab61c763b6e204afbdbc7ce1caf7f5216187322bca8df94f646bc",
+      "parts": [
+        {
+          "file": "vision_wasm_internal.wasm.part0",
+          "bytes": 2097152,
+          "sha256": "6e38d256b20873ec9a082ac6de7063d868cdc162588378c59dab60536acd9be5"
+        },
+        {
+          "file": "vision_wasm_internal.wasm.part1",
+          "bytes": 2097152,
+          "sha256": "dfffe6e8e923e16aec1b7081547e261671d8034b4fffcfca4bf16c9512d29fca"
+        },
+        {
+          "file": "vision_wasm_internal.wasm.part2",
+          "bytes": 2097152,
+          "sha256": "15c4a85da5882b4df4632a7bb2cdee787c89227b858893a36e40b922fcdded53"
+        },
+        {
+          "file": "vision_wasm_internal.wasm.part3",
+          "bytes": 2097152,
+          "sha256": "75f1261faf5be3a00afdca7eb71c5df8db23baea0fa0f0327ddc902d8cf8bb07"
+        },
+        {
+          "file": "vision_wasm_internal.wasm.part4",
+          "bytes": 2097152,
+          "sha256": "890c48064ef9cc66950eecd2564ca30d465192fe2a242302cf6044743895426e"
+        },
+        {
+          "file": "vision_wasm_internal.wasm.part5",
+          "bytes": 667857,
+          "sha256": "17294dcb1631dd39d1817462b29fff6c8bdc668446663e03acf2e2014dac1dce"
+        }
+      ]
+    },
+    "vision_wasm_nosimd_internal.wasm": {
+      "type": "wasm",
+      "totalBytes": 10481398,
+      "sha256": "8a3092d34c79d3f57e6ba8592105e8a90f6b07c27891ffecd14cca428bfd3e31",
+      "parts": [
+        {
+          "file": "vision_wasm_nosimd_internal.wasm.part0",
+          "bytes": 2097152,
+          "sha256": "80776f02e728925e6b596a897048911365ba31eccf5b3956b236477123dd071a"
+        },
+        {
+          "file": "vision_wasm_nosimd_internal.wasm.part1",
+          "bytes": 2097152,
+          "sha256": "fd6a8020f6c5c4cb7daf63dd7e778a390a725a305b726ced3de42adfaba367f0"
+        },
+        {
+          "file": "vision_wasm_nosimd_internal.wasm.part2",
+          "bytes": 2097152,
+          "sha256": "a00c49c7d34bed9b53c822409449d523d9962c2717881ab72b126dae46741560"
+        },
+        {
+          "file": "vision_wasm_nosimd_internal.wasm.part3",
+          "bytes": 2097152,
+          "sha256": "a061403e691a3f0841aa89910c3ca8aef75d33b3e32bd8aebba6b2b66adfbb19"
+        },
+        {
+          "file": "vision_wasm_nosimd_internal.wasm.part4",
+          "bytes": 2092790,
+          "sha256": "dbee9014ea2e14540d684b41547031f847769d57589803def3ce16951526861d"
+        }
+      ]
+    },
+    "pose_landmarker_lite.task": {
+      "type": "model",
+      "totalBytes": 5777746,
+      "sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
+      "parts": [
+        {
+          "file": "pose_landmarker_lite.task.part0",
+          "bytes": 2097152,
+          "sha256": "4064ca5d527a5d8419429b67c5e36aae629f4b00e99418ab567cf611b34233db"
+        },
+        {
+          "file": "pose_landmarker_lite.task.part1",
+          "bytes": 2097152,
+          "sha256": "8221907e8407e905e2cb301bade04f9bbce8cdeacc411c8f9ae2b9d62fc0644f"
+        },
+        {
+          "file": "pose_landmarker_lite.task.part2",
+          "bytes": 1583442,
+          "sha256": "ba1a01e8298bae5357d6c82d57b08f5d741d415ac83535c0e28ff75430a5db29"
+        }
+      ]
+    }
+  }
+}

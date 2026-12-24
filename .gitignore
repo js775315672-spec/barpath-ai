@@ -1,0 +1,5 @@
+node_modules/
+dist/
+barpath-ai-dist*.zip
+public/mediapipe/
+.DS_Store
