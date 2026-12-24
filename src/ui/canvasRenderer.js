@@ -168,35 +168,40 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       targetCtx.restore();
     }
 
-    // 3. Moment arm & barbell vertical line of action
-    if (overlays.momentArm && frame?.tracked && frame?.pose?.joints?.hip) {
+    // 3. Moment arm & barbell vertical line of action (region-aware: shoulder/elbow for upper, hip for lower)
+    const isUpperEx = analysis?.exerciseConfig?.bodyRegion === 'upper';
+    const maJointKey = isUpperEx ? 'shoulder' : 'hip';
+    const maJoint = frame?.pose?.valid ? frame?.pose?.joints?.[maJointKey] : null;
+    if (overlays.momentArm && frame?.tracked && maJoint) {
       const bx = mapX(frame.rawX ?? frame.x);
       const by = mapY(frame.rawY ?? frame.y);
-      const hx = mapX(frame.pose.joints.hip.x);
-      const hy = mapY(frame.pose.joints.hip.y);
+      const jx = mapX(maJoint.x);
+      const jy = mapY(maJoint.y);
       targetCtx.save();
       targetCtx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
       targetCtx.lineWidth = 1.8;
       targetCtx.setLineDash([4, 3]);
       targetCtx.beginPath();
       targetCtx.moveTo(bx, by);
-      targetCtx.lineTo(bx, hy);
+      targetCtx.lineTo(bx, jy);
       targetCtx.stroke();
       targetCtx.setLineDash([]);
       targetCtx.beginPath();
-      targetCtx.moveTo(bx, hy);
-      targetCtx.lineTo(hx, hy);
+      targetCtx.moveTo(bx, jy);
+      targetCtx.lineTo(jx, jy);
       targetCtx.stroke();
-      if (Number.isFinite(frame.bio?.hipMomentArmCm)) {
+      const maCm = isUpperEx ? frame.bio?.shoulderMomentArmCm : frame.bio?.hipMomentArmCm;
+      if (Number.isFinite(maCm)) {
         targetCtx.fillStyle = '#facc15';
         targetCtx.font = 'bold 11px ui-monospace, monospace';
-        targetCtx.fillText(`${frame.bio.hipMomentArmCm.toFixed(1)}cm`, (bx + hx) / 2 - 18, hy - 6);
+        targetCtx.fillText(`${isUpperEx ? '어깨 ' : ''}${maCm.toFixed(1)}cm`, (bx + jx) / 2 - 22, jy - 6);
       }
       targetCtx.restore();
     }
 
-    // 4. MediaPipe 33-point AI Skeleton (Sky Blue)
-    if (overlays.skeleton && frame?.pose?.landmarks) {
+    // 4. MediaPipe 33-point AI Skeleton (Sky Blue) — ONLY when pose.valid === true!
+    const lmOk = (pt) => pt && !pt.occluded && !pt.rejected && (pt.visibility ?? 1) >= 0.52 && (pt.presence ?? 1) >= 0.52;
+    if (overlays.skeleton && frame?.pose?.valid && frame?.pose?.landmarks) {
       const lms = frame.pose.landmarks;
       targetCtx.save();
       targetCtx.strokeStyle = 'rgba(56, 189, 248, 0.88)';
@@ -204,7 +209,7 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       for (const [a, b] of POSE_CONNECTIONS) {
         const pa = lms[a];
         const pb = lms[b];
-        if (!pa || !pb || pa.visibility < 0.5 || pb.visibility < 0.5) continue;
+        if (!lmOk(pa) || !lmOk(pb)) continue;
         targetCtx.beginPath();
         targetCtx.moveTo(mapX(pa.x), mapY(pa.y));
         targetCtx.lineTo(mapX(pb.x), mapY(pb.y));
@@ -213,7 +218,7 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       targetCtx.fillStyle = '#38bdf8';
       for (const id of [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]) {
         const p = lms[id];
-        if (!p || p.visibility < 0.5) continue;
+        if (!lmOk(p)) continue;
         targetCtx.beginPath();
         targetCtx.arc(mapX(p.x), mapY(p.y), 3.4, 0, Math.PI * 2);
         targetCtx.fill();
@@ -221,8 +226,8 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       targetCtx.restore();
     }
 
-    // 5. Joint angles overlay (Sky Blue)
-    if (overlays.jointAngles && frame?.pose?.joints && frame?.pose?.angles) {
+    // 5. Joint angles overlay (Sky Blue) — region-specific & gated on pose.valid
+    if (overlays.jointAngles && frame?.pose?.valid && frame?.pose?.joints && frame?.pose?.angles) {
       const { joints, angles } = frame.pose;
       const label = (pt, txt) => {
         if (!pt || !txt) return;
@@ -230,16 +235,22 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
         const sy = mapY(pt.y) - 6;
         targetCtx.font = 'bold 11px ui-monospace, monospace';
         const w = targetCtx.measureText(txt).width + 6;
-        targetCtx.fillStyle = 'rgba(9, 12, 16, 0.76)';
+        targetCtx.fillStyle = 'rgba(9, 12, 16, 0.78)';
         targetCtx.fillRect(sx - 3, sy - 11, w, 15);
         targetCtx.fillStyle = '#38bdf8';
         targetCtx.fillText(txt, sx, sy);
       };
       targetCtx.save();
-      if (angles.knee !== null) label(joints.knee, `무릎 ${Math.round(angles.knee)}°`);
-      if (angles.hip !== null) label(joints.hip, `엉덩 ${Math.round(angles.hip)}°`);
-      if (angles.trunkLean !== null && joints.shoulder) label(joints.shoulder, `몸통 ${Math.round(angles.trunkLean)}°`);
-      if (angles.elbow !== null) label(joints.elbow, `팔꿈치 ${Math.round(angles.elbow)}°`);
+      if (isUpperEx) {
+        if (angles.shoulder !== null) label(joints.shoulder, `어깨 ${Math.round(angles.shoulder)}°`);
+        if (angles.elbow !== null) label(joints.elbow, `팔꿈치 ${Math.round(angles.elbow)}°`);
+        if (angles.forearmVerticalDeg !== null && joints.wrist) label(joints.wrist, `전완 ${Math.round(angles.forearmVerticalDeg)}°`);
+      } else {
+        if (angles.knee !== null) label(joints.knee, `무릎 ${Math.round(angles.knee)}°`);
+        if (angles.hip !== null) label(joints.hip, `엉덩 ${Math.round(angles.hip)}°`);
+        if (angles.trunkLean !== null && joints.shoulder) label(joints.shoulder, `몸통 ${Math.round(angles.trunkLean)}°`);
+        if (angles.elbow !== null) label(joints.elbow, `팔꿈치 ${Math.round(angles.elbow)}°`);
+      }
       targetCtx.restore();
     }
 

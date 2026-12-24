@@ -7,7 +7,7 @@
  */
 
 import { toRealWorldCm } from './calibration.js';
-import { getStickingPhaseLabel } from './exerciseProfiles.js';
+import { getExerciseProfile, getStickingPhaseLabel } from './exerciseProfiles.js';
 import { computeMean } from './signal.js';
 
 function findNearestValidPose(frames, targetIdx, times) {
@@ -20,7 +20,7 @@ function findNearestValidPose(frames, targetIdx, times) {
         const lag = Math.abs((times[idx] ?? 0) - (times[targetIdx] ?? 0));
         if (lag < bestLag) {
           bestLag = lag;
-          best = { frame: frames[idx], lagSec: lag };
+          best = { frame: frames[idx], frameIdx: idx, lagSec: lag };
         }
       }
     }
@@ -29,12 +29,61 @@ function findNearestValidPose(frames, targetIdx, times) {
   return best;
 }
 
-export function analyzeStickingPoints(frames, reps, kinematics, calibration = null, exerciseId = 'deadlift') {
+function isNearLostFrame(frames, idx, margin = 2) {
+  const lo = Math.max(0, idx - margin);
+  const hi = Math.min(frames.length - 1, idx + margin);
+  for (let k = lo; k <= hi; k++) {
+    if (!frames[k]?.tracked) return true;
+  }
+  return false;
+}
+
+function emptyStickRow(repIndex, hasCal) {
+  return {
+    repIndex,
+    hasStickingPoint: false,
+    frameIndex: null,
+    stickingStartFrame: null,
+    stickingEndFrame: null,
+    stickingDurationSec: 0,
+    timeSec: null,
+    heightCm: null,
+    relativeRomPct: null,
+    entryVelMs: null,
+    stickingVelMs: null,
+    exitVelMs: null,
+    velDropPct: null,
+    grindingMeanVelMs: null,
+    grindingDurationSec: 0,
+    grindingFrames: [],
+    kneeDeg: null,
+    hipDeg: null,
+    trunkDeg: null,
+    elbowDeg: null,
+    shoulderDeg: null,
+    forearmVerticalDeg: null,
+    primaryAngVelDegS: null,
+    primaryMomentArmCm: null,
+    vsBaselineRomPct: null,
+    poseLagSec: null,
+    horizontalDevCm: null,
+    phaseLabel: '—',
+    confidence: hasCal ? 'calibrated' : 'relative_only',
+  };
+}
+
+export function analyzeStickingPoints(frames, reps, kinematics, calibration = null, exerciseId = 'deadlift', options = {}) {
   const vyMs = kinematics?.vyMs || [];
   const vyPxS = kinematics?.vyPxS || [];
   const times = kinematics?.times || [];
   const hasCal = Boolean(calibration && Number.isFinite(calibration.mmPerPx) && calibration.mmPerPx > 0);
   const velSeries = hasCal ? vyMs : vyPxS;
+  const exProfile = getExerciseProfile(exerciseId);
+  const isUpper = exProfile.bodyRegion === 'upper';
+  const bioFrames = options.biomechanics?.perFrame || null;
+  const baselineRomPct = Number.isFinite(options.personalProfile?.typicalStickingRomPct)
+    ? options.personalProfile.typicalStickingRomPct
+    : null;
 
   const refX = frames.find((f) => f?.tracked)?.stabX ?? frames.find((f) => f?.tracked)?.x ?? null;
 
@@ -42,25 +91,7 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
     const cStart = rep.concentricStartFrame;
     const cEnd = rep.concentricEndFrame;
     if (rep.isIncomplete || cStart === null || cEnd === null || cEnd - cStart < 5) {
-      return {
-        repIndex: rep.repIndex,
-        hasStickingPoint: false,
-        frameIndex: null,
-        timeSec: null,
-        heightCm: null,
-        relativeRomPct: null,
-        stickingVelMs: null,
-        grindingMeanVelMs: null,
-        grindingDurationSec: 0,
-        grindingFrames: [],
-        kneeDeg: null,
-        hipDeg: null,
-        trunkDeg: null,
-        poseLagSec: null,
-        horizontalDevCm: null,
-        phaseLabel: '—',
-        confidence: hasCal ? 'calibrated' : 'relative_only',
-      };
+      return emptyStickRow(rep.repIndex, hasCal);
     }
 
     const ys = [];
@@ -95,25 +126,7 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
     }
 
     if (!Number.isFinite(repPeak) || repPeak <= 0 || winEnd - winStart < 2) {
-      return {
-        repIndex: rep.repIndex,
-        hasStickingPoint: false,
-        frameIndex: null,
-        timeSec: null,
-        heightCm: null,
-        relativeRomPct: null,
-        stickingVelMs: null,
-        grindingMeanVelMs: null,
-        grindingDurationSec: 0,
-        grindingFrames: [],
-        kneeDeg: null,
-        hipDeg: null,
-        trunkDeg: null,
-        poseLagSec: null,
-        horizontalDevCm: null,
-        phaseLabel: '—',
-        confidence: hasCal ? 'calibrated' : 'relative_only',
-      };
+      return emptyStickRow(rep.repIndex, hasCal);
     }
 
     // Find initial peak velocity inside 15%-85% concentric window
@@ -130,12 +143,12 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
       }
     }
 
-    // Detect local minimum AFTER initial peak within 15%-85% ROM
+    // Detect local minimum AFTER initial peak within 15%-85% ROM, rejecting dips within ±2 frames of lost tracking
     let stickIdx = -1;
     let stickVel = Infinity;
     const searchFrom = firstPeakIdx >= winStart && firstPeakIdx < winEnd - 1 ? firstPeakIdx + 1 : winStart;
     for (let i = searchFrom; i <= winEnd; i++) {
-      if (!frames[i]?.tracked) continue;
+      if (!frames[i]?.tracked || isNearLostFrame(frames, i, 2)) continue;
       const v = velSeries[i];
       if (v === null || v <= 0) continue;
       if (v < stickVel) {
@@ -144,13 +157,17 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
       }
     }
 
-    // Verify genuine post-minimum rebound
+    // Verify genuine post-minimum rebound (exit velocity)
     let postPeak = -Infinity;
+    let postPeakIdx = -1;
     if (stickIdx >= 0 && stickIdx < winEnd) {
       for (let i = stickIdx + 1; i <= Math.min(cEnd - 1, winEnd + 2); i++) {
         if (!frames[i]?.tracked) continue;
         const v = velSeries[i];
-        if (v !== null && v > postPeak) postPeak = v;
+        if (v !== null && v > postPeak) {
+          postPeak = v;
+          postPeakIdx = i;
+        }
       }
     }
 
@@ -159,7 +176,7 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
     const runs = [];
     let currentRun = [];
     for (let i = winStart; i <= winEnd; i++) {
-      const v = frames[i]?.tracked ? velSeries[i] : null;
+      const v = frames[i]?.tracked && !isNearLostFrame(frames, i, 1) ? velSeries[i] : null;
       const isLow = v !== null && v > 0 && v <= grindThresh;
       if (isLow) {
         currentRun.push(i);
@@ -170,7 +187,6 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
     }
     if (currentRun.length > 0) runs.push(currentRun);
 
-    // Pick longest contiguous run with >= 3 samples
     const validRuns = runs.filter((r) => r.length >= 3);
     let longestRun = [];
     let longestDurSec = 0;
@@ -193,6 +209,7 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
     const isDipWithRebound =
       stickIdx >= 0 &&
       firstPeakIdx >= 0 &&
+      runningPeak > 0 &&
       stickVel < runningPeak * 0.80 &&
       postPeak > stickVel * 1.08;
     const hasStickingPoint = isDipWithRebound || hasGrindZone;
@@ -208,8 +225,45 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
       stickVel = velSeries[stickIdx] ?? 0;
     }
 
+    // Sticking interval boundaries [stickingStartFrame .. stickingEndFrame]
+    let stickingStartFrame = null;
+    let stickingEndFrame = null;
+    let stickingDurationSec = 0;
+    let entryVelMs = null;
+    let exitVelMs = null;
+    let velDropPct = null;
+
+    if (hasStickingPoint && stickIdx >= 0) {
+      if (isDipWithRebound && firstPeakIdx >= 0 && postPeakIdx > stickIdx) {
+        stickingStartFrame = firstPeakIdx;
+        stickingEndFrame = postPeakIdx;
+        entryVelMs = hasCal ? runningPeak : null;
+        exitVelMs = hasCal ? postPeak : null;
+        velDropPct = runningPeak > 0 ? Math.max(0, ((runningPeak - stickVel) / runningPeak) * 100) : null;
+      } else if (hasGrindZone) {
+        stickingStartFrame = longestRun[0];
+        stickingEndFrame = longestRun[longestRun.length - 1];
+        const preV = stickingStartFrame > cStart ? velSeries[Math.max(cStart, stickingStartFrame - 1)] : null;
+        const postV = stickingEndFrame < cEnd ? velSeries[Math.min(cEnd, stickingEndFrame + 1)] : null;
+        entryVelMs = hasCal && Number.isFinite(preV) ? preV : null;
+        exitVelMs = hasCal && Number.isFinite(postV) ? postV : null;
+        velDropPct = Number.isFinite(preV) && preV > 0 ? Math.max(0, ((preV - stickVel) / preV) * 100) : null;
+      }
+      if (stickingStartFrame !== null && stickingEndFrame !== null && stickingEndFrame > stickingStartFrame) {
+        stickingDurationSec = Math.max(0, (times[stickingEndFrame] ?? 0) - (times[stickingStartFrame] ?? 0));
+      }
+    }
+
     const chosenFrame = hasStickingPoint && stickIdx >= 0 ? frames[stickIdx] : null;
     const nearPose = chosenFrame ? findNearestValidPose(frames, stickIdx, times) : null;
+    const validNearAngles = nearPose && nearPose.lagSec <= 0.12 ? nearPose.frame.pose.angles : null;
+    const stickBio = hasStickingPoint && stickIdx >= 0 && bioFrames?.[stickIdx] ? bioFrames[stickIdx] : null;
+    const primaryAngVelDegS = validNearAngles && nearPose && bioFrames?.[nearPose.frameIdx]?.angVel
+      ? (bioFrames[nearPose.frameIdx].angVel[isUpper ? 'elbow' : 'hip'] ?? null)
+      : null;
+    const primaryMomentArmCm = stickBio
+      ? (isUpper ? (stickBio.shoulderMomentArmCm ?? stickBio.elbowMomentArmCm ?? null) : (stickBio.hipMomentArmCm ?? null))
+      : null;
 
     let relativeRomPct = null;
     let heightCm = null;
@@ -232,16 +286,28 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
       repIndex: rep.repIndex,
       hasStickingPoint,
       frameIndex: hasStickingPoint ? stickIdx : null,
+      stickingStartFrame,
+      stickingEndFrame,
+      stickingDurationSec,
       timeSec: hasStickingPoint && stickIdx >= 0 ? (times[stickIdx] ?? null) : null,
       heightCm,
       relativeRomPct,
+      entryVelMs,
       stickingVelMs: hasStickingPoint && hasCal ? stickVel : null,
+      exitVelMs,
+      velDropPct,
       grindingMeanVelMs: grindingVels.length > 0 ? computeMean(grindingVels) : null,
       grindingDurationSec: longestDurSec,
       grindingFrames,
-      kneeDeg: nearPose && nearPose.lagSec <= 0.12 ? (nearPose.frame.pose.angles.knee ?? null) : null,
-      hipDeg: nearPose && nearPose.lagSec <= 0.12 ? (nearPose.frame.pose.angles.hip ?? null) : null,
-      trunkDeg: nearPose && nearPose.lagSec <= 0.12 ? (nearPose.frame.pose.angles.trunkLean ?? null) : null,
+      kneeDeg: validNearAngles?.knee ?? null,
+      hipDeg: validNearAngles?.hip ?? null,
+      trunkDeg: validNearAngles?.trunkLean ?? null,
+      elbowDeg: validNearAngles?.elbow ?? null,
+      shoulderDeg: validNearAngles?.shoulder ?? null,
+      forearmVerticalDeg: validNearAngles?.forearmVerticalDeg ?? null,
+      primaryAngVelDegS,
+      primaryMomentArmCm,
+      vsBaselineRomPct: relativeRomPct !== null && baselineRomPct !== null ? relativeRomPct - baselineRomPct : null,
       poseLagSec: nearPose ? nearPose.lagSec : null,
       horizontalDevCm,
       phaseLabel,
@@ -261,10 +327,12 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
     summary: {
       repsWithSticking: withStick.length,
       avgStickingRomPct: computeMean(withStick.map((r) => r.relativeRomPct)),
+      avgStickingDurationSec: computeMean(withStick.map((r) => r.stickingDurationSec)),
+      avgStickingMinVelMs: computeMean(withStick.map((r) => r.stickingVelMs)),
       avgGrindingVelMs: computeMean(byRep.map((r) => r.grindingMeanVelMs)),
       totalGrindingSec: byRep.reduce((s, r) => s + (r.grindingDurationSec || 0), 0),
       worstRep: withStick.length > 0
-        ? withStick.reduce((a, b) => ((b.grindingDurationSec || 0) > (a.grindingDurationSec || 0) ? b : a), withStick[0])
+        ? withStick.reduce((a, b) => ((b.stickingDurationSec || b.grindingDurationSec || 0) > (a.stickingDurationSec || a.grindingDurationSec || 0) ? b : a), withStick[0])
         : null,
     },
   };

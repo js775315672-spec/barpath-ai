@@ -81,6 +81,46 @@ export function _resetMemoryStoreForTest() {
   memoryFallback = { sessions: new Map(), projects: [] };
 }
 
+/**
+ * Separates saving a raw workout record from qualifying it for personal learning (P0 fix).
+ * Demo videos, missing load, missing calibration, low tracking rate, or unsupported lifts
+ * can still be archived as raw logs (except demos) but MUST be excluded from learning profiles.
+ */
+export function evaluateLearningEligibility(analysis) {
+  const reasons = [];
+  if (!analysis) {
+    return { eligible: false, reasons: ['분석 결과 없음'] };
+  }
+  if (analysis.isDemoVideo) {
+    reasons.push('데모 영상');
+  }
+  const supportsLoad = Boolean(analysis.exerciseConfig?.supportsLoadRecommendation ?? true);
+  if (!supportsLoad) {
+    reasons.push('중량 학습 미지원 종목');
+  }
+  if (!Number.isFinite(analysis.loadKg) || analysis.loadKg <= 0) {
+    reasons.push('중량 미입력');
+  }
+  if (!analysis.calibration?.mmPerPx || analysis.calibration.mmPerPx <= 0) {
+    reasons.push('거리 미보정');
+  }
+  if (analysis.timingQuality === 'invalid') {
+    reasons.push('시간 정보 오류');
+  }
+  const validReps = analysis.vbt?.summary?.validReps
+    ?? (analysis.vbt?.reps || []).filter((r) => !r.isIncomplete && Number.isFinite(r.meanConcentricVel) && r.meanConcentricVel > 0.02).length;
+  if (validReps < 1) {
+    reasons.push('유효 반복 0회');
+  }
+  const totalFrames = analysis.frames?.length ?? 0;
+  const lostCount = analysis.lostSummary?.lostFrameCount ?? 0;
+  const trackPct = totalFrames > 0 ? ((totalFrames - lostCount) / totalFrames) * 100 : 0;
+  if (totalFrames > 0 && trackPct < 80) {
+    reasons.push(`추적 성공률 부족 (${Math.round(trackPct)}%)`);
+  }
+  return { eligible: reasons.length === 0, reasons };
+}
+
 function normalizeSessionRecord(session) {
   const memberCode = String(session.memberCode || 'ME-01').trim() || 'ME-01';
   const id = String(session.id || `sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
@@ -94,6 +134,8 @@ function normalizeSessionRecord(session) {
     tier: session.tier === 'archive' ? 'archive' : 'active',
     manualTierLock: Boolean(session.manualTierLock),
     isDemo: Boolean(session.isDemo),
+    learningEligible: typeof session.learningEligible === 'boolean' ? session.learningEligible : undefined,
+    learningIneligibleReasons: Array.isArray(session.learningIneligibleReasons) ? session.learningIneligibleReasons : [],
     videoName: String(session.videoName || ''),
     analysisId: session.analysisId || null,
     summary: session.summary || {},
@@ -216,16 +258,19 @@ function linearRegression(points) {
     ssRes += (p.y - pred) ** 2;
   }
   const r2 = ssTot > 1e-9 ? Math.max(0, 1 - ssRes / ssTot) : 0;
-  return { slope, intercept, r2, n };
+  const residualStdErr = n > 2 ? Math.sqrt(ssRes / (n - 2)) : 0;
+  return { slope, intercept, r2, residualStdErr, n };
 }
 
 /**
  * Builds a personal statistical & Load-Velocity profile for a given exercise (E02, T22).
- * Excludes demo sessions and options.excludeSessionId.
+ * Excludes demo sessions, learningEligible===false sessions, and options.excludeSessionId.
  */
 export function buildPersonalProfile(sessions, exerciseId, exerciseMvt = 0.15, options = {}) {
   const excludeId = options.excludeSessionId || null;
-  const cleanSessions = sessions.filter((s) => !s.isDemo && (!excludeId || s.id !== excludeId));
+  const cleanSessions = sessions.filter(
+    (s) => !s.isDemo && s.learningEligible !== false && (!excludeId || s.id !== excludeId)
+  );
   const tiered = applyActiveArchiveTiering(cleanSessions).filter((s) => s.exerciseId === exerciseId);
   const active = tiered.filter((s) => s.tier === 'active');
   const archive = tiered.filter((s) => s.tier === 'archive');
@@ -259,35 +304,41 @@ export function buildPersonalProfile(sessions, exerciseId, exerciseMvt = 0.15, o
         const e1RM = (exerciseMvt - lvReg.intercept) / lvReg.slope;
         const validExtrap = Number.isFinite(e1RM) && e1RM >= maxLoad && e1RM <= maxLoad * 1.65;
         if (validExtrap) {
+          const bandHalf = Math.max(0.02, lvReg.residualStdErr);
+          const predictVelocity = (loadKg) => lvReg.slope * loadKg + lvReg.intercept;
           lvProfile = {
             ...lvReg,
             mvt: exerciseMvt,
             estimatedE1RM: e1RM,
-            predictVelocity: (loadKg) => lvReg.slope * loadKg + lvReg.intercept,
+            predictVelocity,
+            predictVelocityWithBand: (loadKg) => {
+              const vel = predictVelocity(loadKg);
+              return { vel, low: vel - bandHalf, high: vel + bandHalf, stdErr: lvReg.residualStdErr };
+            },
             points: lvPoints,
             isQualified: true,
             disqualificationReason: null,
           };
         } else {
           lvProfile = {
-            slope: null, intercept: null, r2: null, n: lvPoints.length, mvt: exerciseMvt,
-            estimatedE1RM: null, predictVelocity: null, points: lvPoints,
+            slope: null, intercept: null, r2: null, residualStdErr: null, n: lvPoints.length, mvt: exerciseMvt,
+            estimatedE1RM: null, predictVelocity: null, predictVelocityWithBand: null, points: lvPoints,
             isQualified: false,
             disqualificationReason: '외삽된 e1RM 범위가 비정상적으로 커서 보류했습니다.',
           };
         }
       } else {
         lvProfile = {
-          slope: null, intercept: null, r2: null, n: lvPoints.length, mvt: exerciseMvt,
-          estimatedE1RM: null, predictVelocity: null, points: lvPoints,
+          slope: null, intercept: null, r2: null, residualStdErr: null, n: lvPoints.length, mvt: exerciseMvt,
+          estimatedE1RM: null, predictVelocity: null, predictVelocityWithBand: null, points: lvPoints,
           isQualified: false,
           disqualificationReason: '중량 증가에 따른 속도 감소 경향이 뚜렷하지 않습니다.',
         };
       }
     } else {
       lvProfile = {
-        slope: null, intercept: null, r2: null, n: lvPoints.length, mvt: exerciseMvt,
-        estimatedE1RM: null, predictVelocity: null, points: lvPoints,
+        slope: null, intercept: null, r2: null, residualStdErr: null, n: lvPoints.length, mvt: exerciseMvt,
+        estimatedE1RM: null, predictVelocity: null, predictVelocityWithBand: null, points: lvPoints,
         isQualified: false,
         disqualificationReason,
       };
@@ -329,6 +380,29 @@ export function buildPersonalProfile(sessions, exerciseId, exerciseMvt = 0.15, o
     }
   }
 
+  // Compare past recommended loads against actual subsequent session execution
+  const chronological = [...tiered].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  const feedbackItems = [];
+  for (let i = 1; i < chronological.length; i++) {
+    const prevRec = chronological[i - 1].recommendation;
+    const actual = chronological[i];
+    if (prevRec && Number.isFinite(prevRec.recommendedLoadKg) && Number.isFinite(actual.loadKg)) {
+      feedbackItems.push({
+        recommendedLoadKg: prevRec.recommendedLoadKg,
+        actualLoadKg: actual.loadKg,
+        followed: Math.abs(actual.loadKg - prevRec.recommendedLoadKg) <= 2.5,
+        actualMeanVel: actual.summary?.meanConcentricVel ?? null,
+      });
+    }
+  }
+  const recommendationFeedback = feedbackItems.length > 0
+    ? {
+        totalComparisons: feedbackItems.length,
+        followedCount: feedbackItems.filter((f) => f.followed).length,
+        latest: feedbackItems[feedbackItems.length - 1],
+      }
+    : null;
+
   return {
     exerciseId,
     activeCount: active.length,
@@ -341,6 +415,7 @@ export function buildPersonalProfile(sessions, exerciseId, exerciseMvt = 0.15, o
     avgVelocityLossPct: computeMean(losses),
     typicalStickingRomPct: computeMean(sticks),
     improvementTrend,
+    recommendationFeedback,
     noteKo: '개인 학습은 신경망 재학습이 아니라 기기 내부 통계·중량-속도 프로파일을 지속적으로 갱신하는 방식입니다.',
   };
 }

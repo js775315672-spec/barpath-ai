@@ -163,10 +163,54 @@ export function analyzeBarPath(frames, reps = [], calibration = null, options = 
     return {
       repIndex: rep.repIndex,
       ...stats,
+      concentricPathLengthCm: concentricStats?.actualPathLengthCm ?? null,
       concentricErrorRatePct: concentricStats?.errorRatePct ?? null,
       eccentricErrorRatePct: eccentricStats?.errorRatePct ?? null,
     };
   });
+
+  // Separate cumulative total path length from per-rep average path length (P1 fix)
+  const validRepLengths = byRep.map((r) => r.actualPathLengthCm).filter((v) => Number.isFinite(v) && v > 0);
+  const validConcLengths = byRep.map((r) => r.concentricPathLengthCm).filter((v) => Number.isFinite(v) && v > 0);
+  const perRepMeanPathLengthCm = computeMean(validRepLengths);
+  const perRepMeanConcentricPathCm = computeMean(validConcLengths);
+  overall.cumulativePathLengthCm = overall.actualPathLengthCm;
+  overall.perRepMeanPathLengthCm = perRepMeanPathLengthCm;
+  overall.perRepMeanConcentricPathCm = perRepMeanConcentricPathCm;
+
+  // Personal curve consistency score (shape similarity of reps vs mean rep J-curve, 10 samples)
+  let personalCurveConsistencyScore = null;
+  const repCurves = [];
+  for (const rep of reps) {
+    if (rep.isIncomplete || rep.concentricStartFrame === null || rep.concentricEndFrame === null) continue;
+    const cs = frames.slice(rep.concentricStartFrame, rep.concentricEndFrame + 1).map(getCoord).filter(Boolean);
+    if (cs.length < 4) continue;
+    const x0 = cs[0].x;
+    const y0 = cs[0].y;
+    const rom = Math.max(1, Math.max(...cs.map((p) => p.y)) - Math.min(...cs.map((p) => p.y)));
+    const samples = [];
+    for (let k = 0; k < 10; k++) {
+      const idx = Math.round((k / 9) * (cs.length - 1));
+      samples.push({ dx: (cs[idx].x - x0) / rom, dy: (cs[idx].y - y0) / rom });
+    }
+    repCurves.push(samples);
+  }
+  if (repCurves.length >= 2) {
+    const meanCurve = Array.from({ length: 10 }, (_, k) => ({
+      dx: computeMean(repCurves.map((c) => c[k].dx)) ?? 0,
+      dy: computeMean(repCurves.map((c) => c[k].dy)) ?? 0,
+    }));
+    const dists = [];
+    for (const c of repCurves) {
+      for (let k = 0; k < 10; k++) {
+        dists.push(Math.hypot(c[k].dx - meanCurve[k].dx, c[k].dy - meanCurve[k].dy));
+      }
+    }
+    const rmsCurveDev = computeRms(dists);
+    if (rmsCurveDev !== null) {
+      personalCurveConsistencyScore = Math.max(0, Math.min(100, 100 - rmsCurveDev * 180));
+    }
+  }
 
   let consistencyScore = null;
   const repErrors = byRep.map((r) => r.errorRatePct).filter((v) => Number.isFinite(v));
@@ -180,5 +224,5 @@ export function analyzeBarPath(frames, reps = [], calibration = null, options = 
     consistencyScore = Math.max(0, Math.min(100, 100 - repErrors[0] * 6));
   }
 
-  return { overall, byRep, consistencyScore, refLineX, refLineY, axisUnit };
+  return { overall, byRep, consistencyScore, personalCurveConsistencyScore, refLineX, refLineY, axisUnit };
 }

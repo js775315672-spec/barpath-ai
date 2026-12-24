@@ -5,13 +5,14 @@
 
 import { rotatePoint, scaleCalibrationForWidth } from './calibration.js';
 import { getExerciseProfile, evaluateExerciseSpecifics } from './exerciseProfiles.js';
-import { smoothPoseAngles, summarizePoseMetrics } from './poseAI.js';
+import { smoothPoseAngles, summarizePoseMetrics, validatePoseTemporalAndBones } from './poseAI.js';
 import { analyzeBarPath } from './barpath.js';
 import { computeKinematics, computeVBTMetrics, segmentReps } from './vbt.js';
 import { analyzeBiomechanics } from './biomechanics.js';
 import { analyzeStickingPoints } from './stickingPoint.js';
 import { summarizeLostSegments } from './tracker.js';
 import { recommendNextSet } from './recommender.js';
+import { evaluateLearningEligibility } from './personalLearning.js';
 
 function clonePose(pose) {
   if (!pose) return null;
@@ -19,8 +20,21 @@ function clonePose(pose) {
     ...pose,
     angles: pose.angles ? { ...pose.angles } : null,
     rawAngles: pose.rawAngles ? { ...pose.rawAngles } : (pose.angles ? { ...pose.angles } : null),
-    joints: pose.joints ? { ...pose.joints } : null,
+    joints: pose.joints
+      ? Object.fromEntries(Object.entries(pose.joints).map(([k, v]) => [k, v ? { ...v } : null]))
+      : null,
+    landmarks: Array.isArray(pose.landmarks) ? pose.landmarks.map((l) => (l ? { ...l } : l)) : pose.landmarks,
   };
+}
+
+function recalcOverrideAngle(a, b, c) {
+  if (!a || !b || !c) return null;
+  const abx = a.x - b.x; const aby = a.y - b.y;
+  const cbx = c.x - b.x; const cby = c.y - b.y;
+  const magA = Math.hypot(abx, aby); const magC = Math.hypot(cbx, cby);
+  if (magA < 1e-5 || magC < 1e-5) return null;
+  const cos = Math.max(-1, Math.min(1, (abx * cbx + aby * cby) / (magA * magC)));
+  return (Math.acos(cos) * 180) / Math.PI;
 }
 
 export function runPostProcessing(rawFrames, options = {}) {
@@ -32,6 +46,7 @@ export function runPostProcessing(rawFrames, options = {}) {
     width = 640,
     height = 480,
     manualBoundaries = null,
+    manualPoseOverrides = null,
     personalProfile = null,
     stabilizationEnabled = true,
     railAxis = null,
@@ -61,6 +76,33 @@ export function runPostProcessing(rawFrames, options = {}) {
   // Deep-clone pose & angles so rawFrames stays 100% immutable across runs (D01 / T12)
   const frames = rawFrames.map((f, idx) => {
     const clonedPose = clonePose(f.pose);
+    // Apply per-frame manual joint coordinate overrides (recomputed without mutating rawFrames)
+    const ov = manualPoseOverrides?.[idx];
+    if (ov && clonedPose) {
+      if (!clonedPose.joints) clonedPose.joints = {};
+      if (!clonedPose.angles) clonedPose.angles = {};
+      for (const [jKey, pt] of Object.entries(ov)) {
+        if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+          clonedPose.joints[jKey] = { x: pt.x, y: pt.y, visibility: 1, presence: 1, manual: true };
+        }
+      }
+      const j = clonedPose.joints;
+      if (j.shoulder && j.elbow && j.wrist) {
+        clonedPose.angles.elbow = recalcOverrideAngle(j.shoulder, j.elbow, j.wrist);
+      }
+      if (j.elbow && j.shoulder && j.hip) {
+        clonedPose.angles.shoulder = recalcOverrideAngle(j.elbow, j.shoulder, j.hip);
+      }
+      if (j.hip && j.knee && j.ankle) {
+        clonedPose.angles.knee = recalcOverrideAngle(j.hip, j.knee, j.ankle);
+      }
+      if (j.shoulder && j.hip && j.knee) {
+        clonedPose.angles.hip = recalcOverrideAngle(j.shoulder, j.hip, j.knee);
+      }
+      clonedPose.rawAngles = { ...clonedPose.angles };
+      clonedPose.valid = true;
+      clonedPose.poseStatus = 'valid';
+    }
     const base = { ...f, frameIdx: idx, pose: clonedPose };
     if (!f.tracked || !Number.isFinite(f.rawX) || !Number.isFinite(f.rawY)) {
       return { ...base, x: null, y: null, stabX: null, stabY: null, tracked: false };
@@ -78,8 +120,12 @@ export function runPostProcessing(rawFrames, options = {}) {
     };
   });
 
+  // Bone-length & single-frame jump sanity check on cloned frames
+  const poseSanity = validatePoseTemporalAndBones(frames, width, height);
+  const frameTimes = frames.map((f, idx) => (Number.isFinite(f.time) ? f.time : idx / 24));
+
   // Compute smoothed angles into separate array WITHOUT modifying raw pose.angles
-  const smoothedArr = smoothPoseAngles(frames);
+  const smoothedArr = smoothPoseAngles(frames, frameTimes);
   for (let i = 0; i < frames.length; i++) {
     frames[i].smoothedAngles = smoothedArr[i];
     if (frames[i].pose && smoothedArr[i]) {
@@ -87,6 +133,8 @@ export function runPostProcessing(rawFrames, options = {}) {
     }
   }
   const poseSummary = summarizePoseMetrics(frames);
+  poseSummary.rejectedBoneSpikes = poseSanity.rejectedBoneSpikes;
+  poseSummary.rejectedJumps = poseSanity.rejectedJumps;
 
   const lostSummary = summarizeLostSegments(frames);
 
@@ -114,7 +162,10 @@ export function runPostProcessing(rawFrames, options = {}) {
     exerciseConfig,
   });
 
-  const sticking = analyzeStickingPoints(frames, vbt.reps, vbt.kinematics, effectiveCalibration, exerciseId);
+  const sticking = analyzeStickingPoints(frames, vbt.reps, vbt.kinematics, effectiveCalibration, exerciseId, {
+    biomechanics,
+    personalProfile,
+  });
 
   const exerciseEval = evaluateExerciseSpecifics(
     exerciseId,
@@ -159,6 +210,7 @@ export function runPostProcessing(rawFrames, options = {}) {
     analyzedAt: new Date().toISOString(),
   };
 
+  partialAnalysis.learningEligibility = evaluateLearningEligibility(partialAnalysis);
   partialAnalysis.recommendation = recommendNextSet(partialAnalysis, personalProfile, exerciseConfig, subjective);
   return partialAnalysis;
 }

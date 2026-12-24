@@ -237,11 +237,39 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
 
   const severeGrind = grindVel !== null && grindVel < 0.18;
   const highSubjectiveFatigue = (rpe !== null && rpe >= 9.5) || (rir !== null && rir === 0);
+  const plateStep = [1.25, 2.5, 5].includes(Number(subjective?.plateStepKg)) ? Number(subjective.plateStepKg) : 2.5;
+  const targetReps = Number.isFinite(subjective?.targetReps) && subjective.targetReps > 0 ? Math.round(subjective.targetReps) : null;
+  const goal = ['strength', 'hypertrophy', 'fatigue'].includes(subjective?.goal) ? subjective.goal : 'hypertrophy';
+  const restSec = Number.isFinite(subjective?.restSec) && subjective.restSec >= 0 ? Math.round(subjective.restSec) : null;
+
+  const firstRepVel = Number.isFinite(vbt.firstRepMeanVel) ? vbt.firstRepMeanVel : (validReps[0]?.meanConcentricVel ?? null);
+  const lastRepVel = Number.isFinite(vbt.lastRepMeanVel) ? vbt.lastRepMeanVel : (validReps[validReps.length - 1]?.meanConcentricVel ?? null);
+  const romRetentionPct = Number.isFinite(vbt.romRetentionPct) ? vbt.romRetentionPct : (100 - romDropPct);
+  const stickingMinVelMs = Number.isFinite(stick.avgStickingMinVelMs) ? stick.avgStickingMinVelMs : null;
+  const stickingDurSec = Number.isFinite(stick.avgStickingDurationSec) ? stick.avgStickingDurationSec : 0;
+
+  if (firstRepVel !== null && lastRepVel !== null && validReps.length >= 2) {
+    reasons.push(`첫 반복 ${firstRepVel.toFixed(2)} m/s → 마지막 반복 ${lastRepVel.toFixed(2)} m/s (ROM 유지율 ${romRetentionPct.toFixed(0)}%)`);
+  }
+  if (stickingMinVelMs !== null) {
+    reasons.push(`스티킹 구간 최저 ${stickingMinVelMs.toFixed(2)} m/s (평균 지속 ${stickingDurSec.toFixed(2)}초)`);
+  }
+  if (restSec !== null) {
+    reasons.push(`휴식시간 ${restSec}초 입력${restSec < 120 ? ' (짧은 휴식으로 속도 회복 저하 가능)' : ''}`);
+  }
+  if (targetReps !== null) {
+    reasons.push(`목표 반복수 ${targetReps}회 대비 완료 ${validReps.length}회`);
+  }
+
   let action = 'maintain';
   let actionLabelKo = '유지 권장';
   let deltaKg = 0;
-  let repTarget = `${validReps.length}회`;
+  let repTarget = `${targetReps ?? validReps.length}회`;
   let summaryKo = '';
+
+  const lowRecovery = restSec !== null && restSec < 120 && velLoss >= 18;
+  const highStickingDur = stickingDurSec >= 0.55;
+  const missedTarget = targetReps !== null && validReps.length < targetReps;
 
   if ((velLoss >= 35 && (severeGrind || formScore < 60)) || (velLoss >= 30 && highSubjectiveFatigue)) {
     action = 'stop';
@@ -254,6 +282,10 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
       recommendedLoadKg: null,
       deltaKg: null,
       recommendedRepsRange: null,
+      expectedVelRange: null,
+      alternatives: null,
+      plateStepKg: plateStep,
+      goal,
       summaryKo,
       primaryReasonKo: summaryKo,
       reasons,
@@ -265,8 +297,13 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
       reliabilityReasons,
       factorScores: {
         meanConcentricVel: meanVel,
+        firstRepVel,
+        lastRepVel,
         peakConcentricVel: peakVel,
         velocityLossPct: velLoss,
+        romRetentionPct,
+        stickingMinVelMs,
+        stickingDurSec,
         grindingVelMs: grindVel,
         grindingDurationSec: grindSec,
         pathErrorRatePct: pathErr,
@@ -279,18 +316,20 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
       },
       isVerifiedNote: '참고용 통계 기반 추천 (유효 반복 2회만으로 정밀 개인화·e1RM 신뢰성이 확정되지는 않습니다)',
     };
-  } else if (velLoss >= 25 || formScore < 65 || (severeGrind && validReps.length >= 2) || condition === 'fatigued' && velLoss >= 20) {
+  } else if (velLoss >= 25 || formScore < 65 || highStickingDur || lowRecovery || missedTarget || (severeGrind && validReps.length >= 2) || (condition === 'fatigued' && velLoss >= 20)) {
     action = 'decrease';
     actionLabelKo = '감량 권장';
-    const pct = velLoss >= 30 || formScore < 55 ? 0.05 : 0.038;
-    deltaKg = -Math.max(2.5, Math.abs(roundToStep(loadKg * pct, 2.5)));
-    repTarget = `${Math.max(3, validReps.length)}~${Math.max(4, validReps.length + 1)}회`;
-    summaryKo = '후반 반복에서 속도 저하 또는 경로·레버리지 편차가 감지되어 소폭 감량을 권장합니다.';
+    const pct = velLoss >= 30 || formScore < 55 || highStickingDur ? 0.05 : 0.032;
+    deltaKg = -Math.max(plateStep, Math.abs(roundToStep(loadKg * pct, plateStep)));
+    const baseR = targetReps ?? validReps.length;
+    repTarget = `${Math.max(3, baseR)}~${Math.max(4, baseR + 1)}회`;
+    summaryKo = '후반 반복 속도 저하·스티킹 지속·피로 요인이 감지되어 소폭 감량을 권장합니다.';
   } else if (
     reliabilityTier !== 'low' &&
     velLoss < 15 &&
     formScore >= 82 &&
     !severeGrind &&
+    !highStickingDur &&
     condition !== 'fatigued' &&
     (rpe === null || rpe <= 8) &&
     (velVsBaseline === null || velVsBaseline >= -2) &&
@@ -298,28 +337,71 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
   ) {
     action = 'increase';
     actionLabelKo = '증량 가능';
-    deltaKg = loadKg >= 120 ? 5 : 2.5;
-    repTarget = `${Math.max(1, validReps.length - 1)}~${validReps.length}회`;
+    deltaKg = loadKg >= 120 ? Math.max(plateStep, roundToStep(loadKg * 0.025, plateStep)) : plateStep;
+    const baseR = targetReps ?? validReps.length;
+    repTarget = `${Math.max(1, baseR - 1)}~${baseR}회`;
     summaryKo = '속도손실이 낮고 반복 일관성이 안정적이어서 소폭 증량 시도가 가능합니다.';
   } else {
     action = 'maintain';
     actionLabelKo = '유지 권장';
     deltaKg = 0;
-    repTarget = `${validReps.length}회`;
+    repTarget = `${targetReps ?? validReps.length}회`;
     summaryKo = reliabilityTier === 'low'
       ? '데이터 신뢰도가 충분하지 않아 보수적으로 현재 중량 유지를 권장합니다.'
       : '현재 중량이 적절한 훈련 범위입니다. 동일 중량에서 속도 일관성을 유지하세요.';
   }
 
-  const recommendedLoadKg = Math.max(0, roundToStep(loadKg + deltaKg, 2.5));
+  const baseRecLoad = Math.max(0, roundToStep(loadKg + deltaKg, plateStep));
+  const altHypertrophy = baseRecLoad;
+  let altStrength;
+  let altFatigue;
+  if (action === 'decrease') {
+    altStrength = Math.max(0, roundToStep(Math.min(loadKg - plateStep, baseRecLoad + plateStep), plateStep));
+    altFatigue = Math.max(0, roundToStep(baseRecLoad - Math.max(plateStep, roundToStep(loadKg * 0.028, plateStep)), plateStep));
+  } else if (action === 'increase') {
+    altStrength = Math.max(baseRecLoad, roundToStep(baseRecLoad + plateStep, plateStep));
+    altFatigue = loadKg;
+  } else {
+    altStrength = loadKg;
+    altFatigue = Math.max(0, roundToStep(loadKg - Math.max(plateStep, roundToStep(loadKg * 0.05, plateStep)), plateStep));
+  }
+
+  const alternatives = {
+    strength: { labelKo: '최대근력', loadKg: altStrength, reps: `${Math.max(1, (targetReps ?? validReps.length) - 1)}~${Math.max(2, targetReps ?? validReps.length)}회` },
+    hypertrophy: { labelKo: '근비대', loadKg: altHypertrophy, reps: `${Math.max(4, targetReps ?? validReps.length)}~${Math.max(6, (targetReps ?? validReps.length) + 2)}회` },
+    fatigue: { labelKo: '피로 관리', loadKg: altFatigue, reps: `${Math.max(4, (targetReps ?? validReps.length) + 1)}~${Math.max(5, (targetReps ?? validReps.length) + 2)}회` },
+  };
+
+  const recommendedLoadKg = alternatives[goal]?.loadKg ?? baseRecLoad;
+  const finalDeltaKg = recommendedLoadKg - loadKg;
+  if (finalDeltaKg > 0) { action = 'increase'; actionLabelKo = '증량 가능'; }
+  else if (finalDeltaKg < 0) { action = 'decrease'; actionLabelKo = '감량 권장'; }
+  else { action = 'maintain'; actionLabelKo = '유지 권장'; }
+
+  // Expected velocity range from qualified personal LVP band (withheld when unqualified)
+  let expectedVelRange = null;
+  if (personalProfile?.lvProfile?.isQualified && personalProfile.lvProfile.predictVelocityWithBand) {
+    const band = personalProfile.lvProfile.predictVelocityWithBand(recommendedLoadKg);
+    if (band) {
+      expectedVelRange = {
+        mean: band.vel,
+        low: Math.max(0.05, band.low),
+        high: Math.max(0.1, band.high),
+      };
+    }
+  }
 
   return {
     action,
     actionLabelKo,
     currentLoadKg: loadKg,
     recommendedLoadKg,
-    deltaKg,
+    deltaKg: finalDeltaKg,
     recommendedRepsRange: repTarget,
+    expectedVelRange,
+    alternatives,
+    plateStepKg: plateStep,
+    goal,
     summaryKo,
     primaryReasonKo: summaryKo,
     reasons,
@@ -331,8 +413,13 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
     reliabilityReasons,
     factorScores: {
       meanConcentricVel: meanVel,
+      firstRepVel,
+      lastRepVel,
       peakConcentricVel: peakVel,
       velocityLossPct: velLoss,
+      romRetentionPct,
+      stickingMinVelMs,
+      stickingDurSec,
       grindingVelMs: grindVel,
       grindingDurationSec: grindSec,
       pathErrorRatePct: pathErr,

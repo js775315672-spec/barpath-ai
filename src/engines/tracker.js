@@ -8,6 +8,8 @@
  * - Records lost frames explicitly and widens search to re-acquire the ORIGINAL anchor.
  */
 
+import { Kalman2D } from './signal.js';
+
 export function extractGrayscale(rgba, width, height) {
   const n = width * height;
   const gray = new Float32Array(n);
@@ -170,6 +172,171 @@ function subPixelOffset(gray, width, height, tmpl, cx, cy, centerScore) {
   return { ox, oy };
 }
 
+/**
+ * Lightweight iterative single-window Lucas-Kanade optical flow proposal.
+ * Tracks fast barbell translation across consecutive grayscale frames.
+ */
+export function estimateLKFlow(prevGray, currGray, width, height, cx, cy, winRadius = 14, maxStep = 28, maxIters = 5) {
+  if (!prevGray || !currGray || !Number.isFinite(cx) || !Number.isFinite(cy)) {
+    return { valid: false, x: null, y: null, dx: 0, dy: 0 };
+  }
+  const r = Math.max(6, Math.min(24, Math.round(winRadius)));
+  if (cx < r + 2 || cx >= width - r - 2 || cy < r + 2 || cy >= height - r - 2) {
+    return { valid: false, x: null, y: null, dx: 0, dy: 0 };
+  }
+
+  let gxx = 0;
+  let gyy = 0;
+  let gxy = 0;
+  const px0 = Math.round(cx);
+  const py0 = Math.round(cy);
+
+  const ixBuf = [];
+  const iyBuf = [];
+  const pVals = [];
+  const coords = [];
+
+  for (let dy = -r; dy <= r; dy += 2) {
+    const py = py0 + dy;
+    const row = py * width;
+    for (let dx = -r; dx <= r; dx += 2) {
+      const px = px0 + dx;
+      const ix = 0.5 * (prevGray[row + px + 1] - prevGray[row + px - 1]);
+      const iy = 0.5 * (prevGray[(py + 1) * width + px] - prevGray[(py - 1) * width + px]);
+      gxx += ix * ix;
+      gyy += iy * iy;
+      gxy += ix * iy;
+      ixBuf.push(ix);
+      iyBuf.push(iy);
+      pVals.push(prevGray[row + px]);
+      coords.push([px, py]);
+    }
+  }
+
+  const det = gxx * gyy - gxy * gxy;
+  if (det < 1e3) {
+    return { valid: false, x: null, y: null, dx: 0, dy: 0 };
+  }
+
+  let ux = 0;
+  let uy = 0;
+  const sampleBilinear = (img, sx, sy) => {
+    const x0 = Math.floor(sx);
+    const y0 = Math.floor(sy);
+    if (x0 < 0 || y0 < 0 || x0 >= width - 1 || y0 >= height - 1) return null;
+    const fx = sx - x0;
+    const fy = sy - y0;
+    const row0 = y0 * width + x0;
+    const row1 = row0 + width;
+    return (
+      img[row0] * (1 - fx) * (1 - fy) +
+      img[row0 + 1] * fx * (1 - fy) +
+      img[row1] * (1 - fx) * fy +
+      img[row1 + 1] * fx * fy
+    );
+  };
+
+  for (let iter = 0; iter < maxIters; iter++) {
+    let bx = 0;
+    let by = 0;
+    let validCnt = 0;
+    for (let k = 0; k < coords.length; k++) {
+      const val = sampleBilinear(currGray, coords[k][0] + ux, coords[k][1] + uy);
+      if (val === null) continue;
+      const it = pVals[k] - val;
+      bx += it * ixBuf[k];
+      by += it * iyBuf[k];
+      validCnt++;
+    }
+    if (validCnt < coords.length * 0.6) {
+      return { valid: false, x: null, y: null, dx: 0, dy: 0 };
+    }
+    const dux = (gyy * bx - gxy * by) / det;
+    const duy = (gxx * by - gxy * bx) / det;
+    if (!Number.isFinite(dux) || !Number.isFinite(duy)) {
+      return { valid: false, x: null, y: null, dx: 0, dy: 0 };
+    }
+    ux += dux;
+    uy += duy;
+    if (Math.hypot(ux, uy) > maxStep) {
+      return { valid: false, x: null, y: null, dx: 0, dy: 0 };
+    }
+    if (Math.hypot(dux, duy) < 0.08) break;
+  }
+
+  const nx = cx + ux;
+  const ny = cy + uy;
+  if (nx < r || nx >= width - r || ny < r || ny >= height - r) {
+    return { valid: false, x: null, y: null, dx: 0, dy: 0 };
+  }
+  return { valid: true, x: nx, y: ny, dx: ux, dy: uy };
+}
+
+/**
+ * Bounded radial-symmetry refinement (capped strictly at <= 2.0px shift)
+ * so the tracked anchor stays centered on concentric barbell plate rings
+ * rather than drifting toward logos or rim highlights.
+ */
+export function refinePlateCenter(gray, width, height, cx, cy, ringRadius = 14) {
+  if (!gray || !Number.isFinite(cx) || !Number.isFinite(cy)) return { x: cx, y: cy, shifted: 0 };
+  const r = Math.max(6, Math.min(30, Math.round(ringRadius)));
+  if (cx < r + 4 || cx >= width - r - 4 || cy < r + 4 || cy >= height - r - 4) {
+    return { x: cx, y: cy, shifted: 0 };
+  }
+
+  const angles = 12;
+  const cosT = new Float32Array(angles);
+  const sinT = new Float32Array(angles);
+  for (let a = 0; a < angles; a++) {
+    const th = (a * Math.PI * 2) / angles;
+    cosT[a] = Math.cos(th);
+    sinT[a] = Math.sin(th);
+  }
+  const radii = [Math.max(4, Math.round(r * 0.45)), Math.max(6, Math.round(r * 0.85))];
+
+  const symScore = (px, py) => {
+    let total = 0;
+    let strong = 0;
+    for (const rad of radii) {
+      for (let a = 0; a < angles; a++) {
+        const sx = Math.round(px + cosT[a] * rad);
+        const sy = Math.round(py + sinT[a] * rad);
+        if (sx <= 0 || sx >= width - 1 || sy <= 0 || sy >= height - 1) continue;
+        const gx = gray[sy * width + sx + 1] - gray[sy * width + sx - 1];
+        const gy = gray[(sy + 1) * width + sx] - gray[(sy - 1) * width + sx];
+        const mag = Math.hypot(gx, gy);
+        if (mag > 6) {
+          const align = Math.abs(gx * cosT[a] + gy * sinT[a]) / mag;
+          total += mag * align;
+          if (align > 0.7) strong++;
+        }
+      }
+    }
+    return strong >= angles * 0.9 ? total : 0;
+  };
+
+  const baseScore = symScore(cx, cy);
+  if (baseScore <= 0) return { x: cx, y: cy, shifted: 0 };
+
+  let bestScore = baseScore;
+  let bestX = cx;
+  let bestY = cy;
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      if (Math.hypot(dx, dy) > 2.01) continue;
+      const sc = symScore(cx + dx, cy + dy);
+      if (sc > bestScore * 1.12) {
+        bestScore = sc;
+        bestX = cx + dx;
+        bestY = cy + dy;
+      }
+    }
+  }
+  const shifted = Math.hypot(bestX - cx, bestY - cy);
+  return { x: bestX, y: bestY, shifted };
+}
+
 export class ZNCCTracker {
   constructor(options = {}) {
     this.patchRadius = options.patchRadius ?? 18;
@@ -182,6 +349,9 @@ export class ZNCCTracker {
     this.adaptiveTemplate = null;
     this.anchorRadial = null;
     this.satellites = [];
+    this.kalman = new Kalman2D();
+    this.prevGray = null;
+    this.plateRadiusHint = options.plateRadiusHint ?? null;
     this.lastX = null;
     this.lastY = null;
     this.lastValidX = null;
@@ -200,6 +370,7 @@ export class ZNCCTracker {
     if (options.searchRadius) this.searchRadius = Math.max(12, Math.min(120, Math.round(options.searchRadius)));
     if (options.confidenceThreshold !== undefined) this.confidenceThreshold = options.confidenceThreshold;
     if (options.reacquireThreshold !== undefined) this.reacquireThreshold = options.reacquireThreshold;
+    if (options.plateRadiusHint !== undefined) this.plateRadiusHint = options.plateRadiusHint;
     this.satelliteRadius = Math.max(6, Math.round(this.patchRadius * 0.45));
 
     this.initialized = false;
@@ -208,6 +379,8 @@ export class ZNCCTracker {
     this.adaptiveTemplate = null;
     this.anchorRadial = null;
     this.satellites = [];
+    this.prevGray = null;
+    this.kalman.reset();
 
     if (!gray || !Number.isFinite(x) || !Number.isFinite(y) || width <= 0 || height <= 0) {
       this.initError = 'invalid_input';
@@ -231,6 +404,7 @@ export class ZNCCTracker {
     this.anchorTemplate = patch;
     this.adaptiveTemplate = { ...patch, data: new Float32Array(patch.data) };
     this.anchorRadial = extractRadialDescriptor(gray, width, height, cx, cy, r);
+    this.prevGray = new Float32Array(gray);
 
     // 4 satellite sub-patches at diagonal offsets for occlusion & rotation backup
     const off = Math.round(r * 0.65);
@@ -250,6 +424,7 @@ export class ZNCCTracker {
     this.anchorX = x;
     this.anchorY = y;
     this.resetToAnchor();
+    this.prevGray = new Float32Array(gray);
     this.initialized = true;
     return true;
   }
@@ -257,6 +432,8 @@ export class ZNCCTracker {
   resetToAnchor() {
     if (!this.anchorTemplate || this.anchorX === null || this.anchorY === null) return;
     this.adaptiveTemplate = { ...this.anchorTemplate, data: new Float32Array(this.anchorTemplate.data) };
+    this.kalman.init(this.anchorX, this.anchorY);
+    this.prevGray = null;
     this.lastX = this.anchorX;
     this.lastY = this.anchorY;
     this.lastValidX = this.anchorX;
@@ -312,10 +489,26 @@ export class ZNCCTracker {
     const r = this.patchRadius;
     const isLost = this.lostStreak > 0;
 
-    // Velocity-predicted search center (damped while lost)
-    const predDamp = isLost ? 0.0 : 0.65;
-    const baseX = Math.max(r, Math.min(width - r - 1, Math.round((this.lastValidX ?? width / 2) + this.velX * predDamp)));
-    const baseY = Math.max(r, Math.min(height - r - 1, Math.round((this.lastValidY ?? height / 2) + this.velY * predDamp)));
+    // Kalman constant-velocity prediction (damped while lost to prevent drifting off target)
+    let predX = this.lastValidX ?? width / 2;
+    let predY = this.lastValidY ?? height / 2;
+    if (!isLost && this.kalman.initialized) {
+      const kp = this.kalman.predict(1);
+      if (kp && Number.isFinite(kp.x) && Number.isFinite(kp.y)) {
+        // Clamp prediction step relative to last valid position for stability
+        const dx = Math.max(-this.searchRadius * 0.75, Math.min(this.searchRadius * 0.75, kp.x - predX));
+        const dy = Math.max(-this.searchRadius * 0.75, Math.min(this.searchRadius * 0.75, kp.y - predY));
+        predX += dx;
+        predY += dy;
+      }
+    }
+    const baseX = Math.max(r, Math.min(width - r - 1, Math.round(predX)));
+    const baseY = Math.max(r, Math.min(height - r - 1, Math.round(predY)));
+
+    // Lightweight Lucas-Kanade optical flow proposal for fast motion / blur resilience
+    const lkProp = !isLost && this.prevGray && this.lastValidX !== null && this.lastValidY !== null
+      ? estimateLKFlow(this.prevGray, gray, width, height, this.lastValidX, this.lastValidY, Math.min(16, r), this.searchRadius)
+      : { valid: false, x: null, y: null };
 
     const activeRadius = isLost
       ? Math.min(Math.round(this.searchRadius * 2.2), Math.max(width, height))
@@ -350,9 +543,26 @@ export class ZNCCTracker {
       }
     }
 
-    // Periodic full-frame coarse scan when lost for 3+ frames
-    if (isLost && this.lostStreak % 3 === 0 && bestScore < this.reacquireThreshold) {
-      const scanStep = 8;
+    // Evaluate LK optical flow proposal directly in case fast motion exceeded coarse grid
+    if (lkProp.valid) {
+      const lx = Math.max(r, Math.min(width - r - 1, Math.round(lkProp.x)));
+      const ly = Math.max(r, Math.min(height - r - 1, Math.round(lkProp.y)));
+      const lRes = scoreNormalizedPatch(gray, width, height, this.anchorTemplate, lx, ly);
+      const lAdapt = this.adaptiveTemplate
+        ? scoreNormalizedPatch(gray, width, height, this.adaptiveTemplate, lx, ly)
+        : lRes;
+      const lMax = Math.max(lRes, lAdapt);
+      if (lMax > bestScore) {
+        bestScore = lMax;
+        bestAnchor = lRes;
+        bestX = lx;
+        bestY = ly;
+      }
+    }
+
+    // Periodic full-frame coarse scan every 2 lost frames (step 6px) against ORIGINAL anchor only
+    if (isLost && this.lostStreak % 2 === 0 && bestScore < this.reacquireThreshold) {
+      const scanStep = 6;
       for (let y = r; y < height - r; y += scanStep) {
         for (let x = r; x < width - r; x += scanStep) {
           const res = scoreNormalizedPatch(gray, width, height, this.anchorTemplate, x, y);
@@ -366,7 +576,7 @@ export class ZNCCTracker {
       }
     }
 
-    // Fine 1px refinement around best coarse location
+    // Fine 1px refinement around best coarse location (and around LK proposal when close/strong)
     const refX = bestX;
     const refY = bestY;
     const refineRad = isLost ? 4 : 2;
@@ -406,6 +616,10 @@ export class ZNCCTracker {
       this.lostStreak++;
       this.velX *= 0.4;
       this.velY *= 0.4;
+      if (this.kalman.initialized) {
+        this.kalman.vx *= 0.4;
+        this.kalman.vy *= 0.4;
+      }
       return {
         frameIdx,
         x: null,
@@ -424,16 +638,31 @@ export class ZNCCTracker {
       : this.anchorTemplate;
     const refCenterScore = Math.max(bestEval.anchorScore, bestEval.adaptiveScore);
     const { ox, oy } = subPixelOffset(gray, width, height, refTmpl, finalX, finalY, refCenterScore);
-    const subX = finalX + ox;
-    const subY = finalY + oy;
+    let subX = finalX + ox;
+    let subY = finalY + oy;
 
-    // Velocity update (reject extreme velocity spike on reacquisition)
+    // Bounded radial-symmetry plate center refinement (<= 2.0px) when anchor match is strong
+    if (bestAnchor >= 0.72 && bestRadial >= 0.78) {
+      const sym = refinePlateCenter(gray, width, height, subX, subY, this.plateRadiusHint || r);
+      if (sym.shifted > 0 && sym.shifted <= 2.01) {
+        const symScore = scoreNormalizedPatch(gray, width, height, this.anchorTemplate, Math.round(sym.x), Math.round(sym.y));
+        if (symScore >= bestAnchor - 0.04) {
+          subX = sym.x;
+          subY = sym.y;
+        }
+      }
+    }
+
+    // Update Kalman + legacy velocity tracker
     if (!isLost && this.lastValidX !== null && this.lastValidY !== null) {
       this.velX = 0.55 * this.velX + 0.45 * (subX - this.lastValidX);
       this.velY = 0.55 * this.velY + 0.45 * (subY - this.lastValidY);
+      const rScale = confidence >= 0.85 ? 0.6 : confidence >= 0.72 ? 1.0 : 2.2;
+      this.kalman.update(subX, subY, rScale);
     } else {
       this.velX = 0;
       this.velY = 0;
+      this.kalman.init(subX, subY);
     }
 
     const status = isLost ? 'reacquired' : 'tracked';
@@ -442,6 +671,7 @@ export class ZNCCTracker {
     this.lastY = subY;
     this.lastValidX = subX;
     this.lastValidY = subY;
+    this.prevGray = new Float32Array(gray);
 
     // Conservative adaptive template blend (only on strong anchor + radial agreement)
     if (
@@ -475,6 +705,7 @@ export class ZNCCTracker {
       confidence: Math.max(0, Math.min(1, confidence)),
       anchorScore: Math.max(0, bestAnchor),
       radialScore: bestRadial,
+      usedLK: Boolean(lkProp.valid),
       status,
     };
   }

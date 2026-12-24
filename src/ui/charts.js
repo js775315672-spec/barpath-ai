@@ -12,6 +12,9 @@ export function renderSyncChartSVG(container, analysis, currentFrameIdx, options
     showHip = true,
     showTrunk = false,
     showAnkle = false,
+    showElbow = false,
+    showShoulder = false,
+    showForearm = false,
     zoomStartFrac = 0,
     zoomEndFrac = 1,
     onSelectFrame = () => {},
@@ -70,10 +73,13 @@ export function renderSyncChartSVG(container, analysis, currentFrameIdx, options
   };
 
   const velPath = buildPath((f) => (f.tracked ? f[velKey] : null), yVel);
-  const kneePath = showKnee ? buildPath((f) => f.pose?.angles?.knee ?? null, yAng) : '';
-  const hipPath = showHip ? buildPath((f) => f.pose?.angles?.hip ?? null, yAng) : '';
-  const trunkPath = showTrunk ? buildPath((f) => f.pose?.angles?.trunkLean ?? null, yAng) : '';
-  const anklePath = showAnkle ? buildPath((f) => f.pose?.angles?.ankle ?? null, yAng) : '';
+  const kneePath = showKnee ? buildPath((f) => f.pose?.valid ? (f.pose?.angles?.knee ?? null) : null, yAng) : '';
+  const hipPath = showHip ? buildPath((f) => f.pose?.valid ? (f.pose?.angles?.hip ?? null) : null, yAng) : '';
+  const trunkPath = showTrunk ? buildPath((f) => f.pose?.valid ? (f.pose?.angles?.trunkLean ?? null) : null, yAng) : '';
+  const anklePath = showAnkle ? buildPath((f) => f.pose?.valid ? (f.pose?.angles?.ankle ?? null) : null, yAng) : '';
+  const elbowPath = showElbow ? buildPath((f) => f.pose?.valid ? (f.pose?.angles?.elbow ?? null) : null, yAng) : '';
+  const shoulderPath = showShoulder ? buildPath((f) => f.pose?.valid ? (f.pose?.angles?.shoulder ?? null) : null, yAng) : '';
+  const forearmPath = showForearm ? buildPath((f) => f.pose?.valid ? (f.pose?.angles?.forearmVerticalDeg ?? null) : null, yAng) : '';
 
   // Phase tint bands (concentric green / eccentric blue)
   const concThr = hasCal ? 0.04 : 8;
@@ -148,6 +154,9 @@ export function renderSyncChartSVG(container, analysis, currentFrameIdx, options
       ${hipPath ? `<path d="${hipPath}" fill="none" stroke="#facc15" stroke-width="1.5" opacity="0.82" stroke-dasharray="4 2"/>` : ''}
       ${trunkPath ? `<path d="${trunkPath}" fill="none" stroke="#cbd5e1" stroke-width="1.4" opacity="0.78"/>` : ''}
       ${anklePath ? `<path d="${anklePath}" fill="none" stroke="#f472b6" stroke-width="1.4" opacity="0.82" stroke-dasharray="2 2"/>` : ''}
+      ${elbowPath ? `<path d="${elbowPath}" fill="none" stroke="#38bdf8" stroke-width="1.6" opacity="0.90"/>` : ''}
+      ${shoulderPath ? `<path d="${shoulderPath}" fill="none" stroke="#facc15" stroke-width="1.5" opacity="0.85" stroke-dasharray="4 2"/>` : ''}
+      ${forearmPath ? `<path d="${forearmPath}" fill="none" stroke="#a78bfa" stroke-width="1.4" opacity="0.82" stroke-dasharray="2 2"/>` : ''}
       <path d="${velPath}" fill="none" stroke="#22c55e" stroke-width="2.2" stroke-linejoin="round"/>
       ${stickDots}
       ${curX !== null ? `<line x1="${curX}" y1="${pad.top}" x2="${curX}" y2="${H - pad.bottom}" stroke="#f3f4f6" stroke-width="1.5"/>` : ''}

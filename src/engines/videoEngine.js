@@ -186,13 +186,16 @@ export async function analyzeVideoFrames(video, options) {
   // Initialize MediaPipe pose AI gracefully (never blocks or aborts barbell analysis)
   let poseReady = false;
   if (enablePoseAI && poseEngine) {
-    onProgress({ phase: 'pose_init', pct: 2, message: '관절 AI 모델 준비 중…' });
+    onProgress({ phase: 'pose_init', pct: 0, framePct: 0, message: '관절 AI 모델 준비 중…' });
     poseReady = await poseEngine.init((message) => {
-      onProgress({ phase: 'pose_init', pct: 3, message });
+      onProgress({ phase: 'pose_init', pct: 0, framePct: 0, message });
     });
+    poseEngine.resetTrackingState?.();
   }
 
   const poseStride = options.poseStride ?? (safeFps >= 20 ? 2 : 1);
+  const preferUpper = Boolean(options.preferUpper);
+  const plateRadiusPx = Number.isFinite(options.plateRadiusPx) ? options.plateRadiusPx : null;
   const total = timestamps.length;
 
   // Choose reference frame index closest to targetPoint.timeSec (default 0)
@@ -213,6 +216,7 @@ export async function analyzeVideoFrames(video, options) {
     searchRadius: adjSearch,
     confidenceThreshold,
     reacquireThreshold: Math.min(0.75, confidenceThreshold + 0.1),
+    plateRadiusHint: plateRadiusPx,
   });
   const stabilizer = new BackgroundStabilizer({
     patchRadius: Math.max(8, Math.round(12)),
@@ -225,8 +229,9 @@ export async function analyzeVideoFrames(video, options) {
   let timeoutCount = 0;
   let duplicateCount = 0;
   let prevActualTime = null;
+  let lastPoseBbox = null;
 
-  const readFrameData = async (i) => {
+  const readFrameData = async (i, barHint = null) => {
     const reqT = timestamps[i];
     const seekRes = await seekVideo(video, reqT);
     const actualTime = Number.isFinite(seekRes.actualTime) ? seekRes.actualTime : reqT;
@@ -247,7 +252,16 @@ export async function analyzeVideoFrames(video, options) {
     } else if (i % poseStride !== 0) {
       pose = { valid: false, poseStatus: 'skipped', side: null, confidence: 0, joints: null, angles: null, landmarks: null };
     } else {
-      const det = poseEngine.detect(canvas, width, height, sideMode);
+      const barPoint = barHint && Number.isFinite(barHint.x) && Number.isFinite(barHint.y)
+        ? barHint
+        : (Number.isFinite(tx) && Number.isFinite(ty) ? { x: tx, y: ty } : null);
+      const det = poseEngine.detect(canvas, width, height, sideMode, {
+        barPoint,
+        prevBbox: lastPoseBbox,
+        preferUpper,
+        barOcclusionZone: barPoint && plateRadiusPx ? { x: barPoint.x, y: barPoint.y, radius: plateRadiusPx } : null,
+      });
+      if (det?.valid && det.bbox) lastPoseBbox = det.bbox;
       pose = {
         ...det,
         poseStatus: det?.valid ? 'valid' : 'not_detected',
@@ -263,10 +277,10 @@ export async function analyzeVideoFrames(video, options) {
       if (signal.cancelled) {
         return { cancelled: true, frames: [], width, height, scale, fps: safeFps, poseReady, refIdx };
       }
-      grayCache[i] = await readFrameData(i);
-      const pct = 5 + Math.round(((i + 1) / total) * 40);
+      grayCache[i] = await readFrameData(i, { x: tx, y: ty });
+      const framePct = Math.round(((i + 1) / total) * 100);
       if (i % 3 === 0) {
-        onProgress({ phase: 'analyzing', pct, frameIdx: i, total, message: `프레임 준비 ${i + 1}/${total} (${pct}%)` });
+        onProgress({ phase: 'analyzing', pct: framePct, framePct, frameIdx: i, total, message: `프레임 준비 ${i + 1}/${total} (${framePct}%)` });
         await new Promise((r) => setTimeout(r, 0));
       }
     }
@@ -280,7 +294,10 @@ export async function analyzeVideoFrames(video, options) {
     if (signal.cancelled) {
       return { cancelled: true, frames: frames.filter(Boolean), width, height, scale, fps: safeFps, poseReady, refIdx };
     }
-    const fd = await readFrameData(i);
+    const barHint = tracker.lastValidX !== null && tracker.lastValidY !== null
+      ? { x: tracker.lastValidX, y: tracker.lastValidY }
+      : { x: tx, y: ty };
+    const fd = await readFrameData(i, barHint);
     let trackRes;
     let camDx = 0;
     let camDy = 0;
@@ -360,15 +377,16 @@ export async function analyzeVideoFrames(video, options) {
     };
 
     processed++;
-    const pct = 5 + Math.round((processed / total) * 95);
+    const framePct = Math.round((processed / total) * 100);
     if (i === refIdx || i === total - 1 || i % 2 === 0) {
       onProgress({
         phase: 'analyzing',
-        pct,
+        pct: framePct,
+        framePct,
         frameIdx: i,
         total,
         status: trackRes.status,
-        message: `분석 중 ${processed}/${total} (${pct}%)`,
+        message: `분석 중 ${processed}/${total} (${framePct}%)`,
       });
     }
     if (i % 3 === 0) await new Promise((r) => setTimeout(r, 0));

@@ -15,15 +15,41 @@ export function renderAITab(container, state, callbacks = {}) {
   const profile = state.personalProfile;
   const ex = getExerciseProfile(state.exerciseId);
   const rec = analysis?.recommendation;
-  const subj = state.subjective || { rpe: '', rir: '', condition: '' };
+  const subj = state.subjective || {
+    rpe: '', rir: '', condition: '', targetReps: '', goal: 'hypertrophy', restSec: '', plateStepKg: 2.5,
+  };
 
   const subjCard = `
     <div class="card" style="margin-bottom:12px;">
       <div class="card-header">
-        <h3 class="card-title">주관적 상태 입력 (추천 보정)</h3>
+        <h3 class="card-title">세트 조건 · 주관적 상태 입력 (추천 보정)</h3>
         <span class="card-meta">선택 사항</span>
       </div>
       <div class="subj-grid">
+        <label class="inline-field">
+          <span>훈련 목적</span>
+          <select id="selSubjGoal" class="top-select" style="flex:1;">
+            <option value="strength" ${subj.goal === 'strength' ? 'selected' : ''}>최대근력</option>
+            <option value="hypertrophy" ${!subj.goal || subj.goal === 'hypertrophy' ? 'selected' : ''}>근비대</option>
+            <option value="fatigue" ${subj.goal === 'fatigue' ? 'selected' : ''}>피로 관리</option>
+          </select>
+        </label>
+        <label class="inline-field">
+          <span>목표 반복</span>
+          <input id="inpSubjTargetReps" type="number" min="1" max="30" step="1" placeholder="예: 5" value="${subj.targetReps ?? ''}" style="flex:1; min-width:54px;" />
+        </label>
+        <label class="inline-field">
+          <span>원판 단위</span>
+          <select id="selSubjPlateStep" class="top-select" style="flex:1;">
+            <option value="1.25" ${Number(subj.plateStepKg) === 1.25 ? 'selected' : ''}>1.25 kg</option>
+            <option value="2.5" ${!subj.plateStepKg || Number(subj.plateStepKg) === 2.5 ? 'selected' : ''}>2.5 kg</option>
+            <option value="5" ${Number(subj.plateStepKg) === 5 ? 'selected' : ''}>5 kg</option>
+          </select>
+        </label>
+        <label class="inline-field">
+          <span>휴식(초)</span>
+          <input id="inpSubjRestSec" type="number" min="0" max="900" step="15" placeholder="180" value="${subj.restSec ?? ''}" style="flex:1; min-width:58px;" />
+        </label>
         <label class="inline-field">
           <span>RPE</span>
           <select id="selSubjRpe" class="top-select" style="flex:1;">
@@ -58,21 +84,19 @@ export function renderAITab(container, state, callbacks = {}) {
   let setSummaryHtml = '';
   if (analysis) {
     const vbt = analysis.vbt?.summary || {};
+    const stickSum = analysis.sticking?.summary || {};
     const stick = analysis.sticking?.byRep?.find((r) => r.hasStickingPoint);
     const lostCount = analysis.lostSummary?.lostFrameCount ?? 0;
     const totalFrames = analysis.frames?.length ?? 0;
     const trackPct = totalFrames > 0 ? ((totalFrames - lostCount) / totalFrames) * 100 : null;
-    const poseValid = analysis.poseSummary?.poseValidCount ?? 0;
-    const poseAtt = analysis.poseSummary?.poseAttemptedCount ?? 0;
-    const consistency = analysis.barpath?.consistencyScore;
     setSummaryHtml = `
       <div class="sync-readout" style="grid-template-columns:repeat(3,1fr); margin-top:8px; margin-bottom:10px;">
-        <div class="sync-item"><span>평균 상승속도</span><strong style="color:var(--green)">${fmtVel(vbt.meanConcentricVel)}</strong></div>
-        <div class="sync-item"><span>속도손실률</span><strong>${fmtPct(vbt.velocityLossPct)}</strong></div>
-        <div class="sync-item"><span>바패스 일관성</span><strong>${consistency !== null && consistency !== undefined ? `${Math.round(consistency)}점` : '—'}</strong></div>
-        <div class="sync-item"><span>주요 스티킹 위치</span><strong style="color:${stick ? 'var(--red)' : 'var(--muted)'}">${stick ? escapeHtml(stick.phaseLabel) : '감지 없음'}</strong></div>
+        <div class="sync-item"><span>첫 / 마지막 반복</span><strong style="color:var(--green)">${fmtVel(vbt.firstRepMeanVel, false)} → ${fmtVel(vbt.lastRepMeanVel, false)}</strong></div>
+        <div class="sync-item"><span>속도손실 / ROM유지</span><strong>${fmtPct(vbt.velocityLossPct)} · ${fmtPct(vbt.romRetentionPct)}</strong></div>
+        <div class="sync-item"><span>스티킹 위치/지속</span><strong style="color:${stick ? 'var(--red)' : 'var(--muted)'}">${stick ? `${escapeHtml(stick.phaseLabel)} (${(stickSum.avgStickingDurationSec ?? 0).toFixed(2)}s)` : '없음'}</strong></div>
+        <div class="sync-item"><span>평균 상승속도</span><strong style="color:var(--sky)">${fmtVel(vbt.meanConcentricVel)}</strong></div>
+        <div class="sync-item"><span>바패스 일관성</span><strong>${analysis.barpath?.consistencyScore !== null && analysis.barpath?.consistencyScore !== undefined ? `${Math.round(analysis.barpath.consistencyScore)}점` : '—'}</strong></div>
         <div class="sync-item"><span>추적 성공률</span><strong>${fmtPct(trackPct)}</strong></div>
-        <div class="sync-item"><span>관절 인식률</span><strong style="color:var(--sky)">${poseAtt > 0 ? `${Math.round((poseValid / poseAtt) * 100)}%` : '미측정'}</strong></div>
       </div>
     `;
   }
@@ -83,7 +107,7 @@ export function renderAITab(container, state, callbacks = {}) {
       <div class="ai-hero" style="text-align:center; padding:28px 18px;">
         <h3 class="card-title" style="margin-bottom:8px;">다음 세트 추천 대기 중</h3>
         <p style="color:var(--muted); font-size:13px; margin:0;">
-          [영상] 탭에서 분석을 완료하면 거리 보정·중량·유효 반복·추적 품질·관절 인식률·개인 기록을 종합해 추천 가능 여부와 신뢰도를 판정합니다.
+          [영상] 탭에서 분석을 완료하면 거리 보정·중량·유효 반복·스티킹·추적 품질·관절 인식률·개인 기록을 종합해 추천 가능 여부와 신뢰도를 판정합니다.
         </p>
       </div>
     `;
@@ -122,6 +146,24 @@ export function renderAITab(container, state, callbacks = {}) {
     const headline = rec.action === 'stop'
       ? '휴식 / 세트 종료 권장'
       : `${rec.recommendedLoadKg !== null ? `${rec.recommendedLoadKg} kg` : '—'} × ${rec.recommendedRepsRange ?? '—'}`;
+    const deltaTag = rec.action !== 'stop' && Number.isFinite(rec.deltaKg)
+      ? `<span class="badge ${rec.deltaKg > 0 ? 'badge-green' : rec.deltaKg < 0 ? 'badge-yellow' : 'badge-gray'}">현재 대비 ${rec.deltaKg > 0 ? '+' : ''}${rec.deltaKg} kg</span>`
+      : '';
+    const altHtml = rec.alternatives ? `
+      <div class="sync-readout" style="grid-template-columns:repeat(3,1fr); margin-top:8px; margin-bottom:10px;">
+        ${['strength', 'hypertrophy', 'fatigue'].map((k) => {
+          const a = rec.alternatives[k];
+          const active = rec.goal === k;
+          return `
+            <div class="sync-item" style="border:${active ? '1px solid var(--sky)' : '1px solid var(--border)'}; border-radius:8px; padding:6px;">
+              <span>${escapeHtml(a.labelKo)}</span>
+              <strong style="color:${active ? 'var(--sky)' : 'var(--text)'}">${a.loadKg}kg</strong>
+              <small style="color:var(--muted); font-size:10px;">${escapeHtml(a.reps)}</small>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    ` : '';
 
     recHero = `
       <div class="ai-hero">
@@ -132,10 +174,15 @@ export function renderAITab(container, state, callbacks = {}) {
             <span class="badge ${badgeCls}">${escapeHtml(rec.actionLabelKo)}</span>
           </div>
         </div>
-        <div class="ai-rec-load" style="color:${rec.action === 'stop' ? 'var(--red)' : rec.action === 'increase' ? 'var(--green)' : rec.action === 'decrease' ? 'var(--yellow)' : 'var(--text)'}">
-          ${escapeHtml(headline)}
+        <div style="display:flex; align-items:baseline; gap:8px; flex-wrap:wrap;">
+          <div class="ai-rec-load" style="color:${rec.action === 'stop' ? 'var(--red)' : rec.action === 'increase' ? 'var(--green)' : rec.action === 'decrease' ? 'var(--yellow)' : 'var(--text)'}">
+            ${escapeHtml(headline)}
+          </div>
+          ${deltaTag}
         </div>
+        ${rec.expectedVelRange ? `<div style="font-size:12px; color:var(--sky); margin-bottom:4px;">예상 첫 반복 속도: <strong>${rec.expectedVelRange.mean.toFixed(2)} m/s</strong> (${rec.expectedVelRange.low.toFixed(2)}~${rec.expectedVelRange.high.toFixed(2)} m/s)</div>` : ''}
         <p style="margin:4px 0 8px; color:var(--text-secondary); font-size:13px;">${escapeHtml(rec.summaryKo)}</p>
+        ${altHtml}
         ${setSummaryHtml}
 
         <div class="ai-scores">
@@ -175,6 +222,12 @@ export function renderAITab(container, state, callbacks = {}) {
 
   const lv = profile?.lvProfile;
   const trend = profile?.improvementTrend;
+  const fb = profile?.recommendationFeedback;
+  const defaultSliderLoad = Number.isFinite(analysis?.loadKg) && analysis.loadKg > 0
+    ? analysis.loadKg
+    : (lv?.points?.length ? Math.round(lv.points[lv.points.length - 1].x) : 100);
+  const sliderMin = lv?.points?.length ? Math.max(20, Math.floor(Math.min(...lv.points.map((p) => p.x)) * 0.7)) : 20;
+  const sliderMax = lv?.isQualified && lv.estimatedE1RM ? Math.round(lv.estimatedE1RM * 1.05) : Math.max(200, defaultSliderLoad + 40);
 
   container.innerHTML = `
     ${subjCard}
@@ -187,7 +240,14 @@ export function renderAITab(container, state, callbacks = {}) {
           <span class="badge badge-sky">Active ${profile?.activeCount ?? 0} · Archive ${profile?.archiveCount ?? 0}</span>
         </div>
         <div class="chart-box" id="lvScatterBox"></div>
-        ${lv && !lv.isQualified && lv.disqualificationReason ? `<div class="disclaimer-note" style="color:var(--yellow);">회귀 미산출: ${escapeHtml(lv.disqualificationReason)}</div>` : ''}
+        ${lv?.isQualified && lv.predictVelocityWithBand ? `
+          <div class="slider-row" style="margin-top:8px;">
+            <span>중량 예측</span>
+            <input id="rngLvpLoad" type="range" min="${sliderMin}" max="${sliderMax}" step="2.5" value="${defaultSliderLoad}" />
+            <span class="slider-val tabular" id="lblLvpLoad">${defaultSliderLoad} kg</span>
+          </div>
+          <div id="lblLvpPred" style="font-size:12px; color:var(--sky); text-align:right; margin-top:2px;"></div>
+        ` : (lv && !lv.isQualified && lv.disqualificationReason ? `<div class="disclaimer-note" style="color:var(--yellow);">회귀 미산출: ${escapeHtml(lv.disqualificationReason)}</div>` : `<div class="disclaimer-note">개인 LVP 회귀 산출 조건: 서로 다른 중량 3개 이상 · 10kg(10%) 이상 범위 · 2일 이상 기록</div>`)}
         <div class="sync-readout" style="grid-template-columns:repeat(3,1fr);">
           <div class="sync-item"><span>기울기 / R²</span><strong>${lv?.isQualified && lv.slope !== null ? `${lv.slope.toFixed(4)} / ${lv.r2?.toFixed(2) ?? '—'}` : '—'}</strong></div>
           <div class="sync-item"><span>프로파일 e1RM</span><strong style="color:var(--sky)">${lv?.isQualified && lv.estimatedE1RM ? `${Math.round(lv.estimatedE1RM)} kg` : '—'}</strong></div>
@@ -197,11 +257,11 @@ export function renderAITab(container, state, callbacks = {}) {
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">개인 기준선 (Personal Baseline)</h3>
+          <h3 class="card-title">개인 기준선 · 추천 피드백</h3>
         </div>
         <div class="insight-list">
           <div class="insight-row">
-            <div><strong>정상 ROM 범위</strong><small>최신 Active 세트 기준 (데모 제외)</small></div>
+            <div><strong>정상 ROM 범위</strong><small>최신 Active 학습 적격 세트 기준</small></div>
             <span class="badge badge-gray">${profile?.normalRomRangeCm ? `${profile.normalRomRangeCm.min.toFixed(1)}~${profile.normalRomRangeCm.max.toFixed(1)} cm` : '—'}</span>
           </div>
           <div class="insight-row">
@@ -216,8 +276,12 @@ export function renderAITab(container, state, callbacks = {}) {
             <div><strong>대표 스티킹 구간</strong><small>평균 발생 상대 ROM 위치</small></div>
             <span class="badge badge-red">${fmtPct(profile?.typicalStickingRomPct)}</span>
           </div>
+          <div class="insight-row">
+            <div><strong>추천 반영 피드백</strong><small>이전 추천 중량 대비 실제 수행</small></div>
+            <span class="badge badge-sky">${fb ? `${fb.followedCount}/${fb.totalComparisons}회 일치` : '—'}</span>
+          </div>
         </div>
-        <div class="disclaimer-note">${escapeHtml(profile?.noteKo || '개인 학습은 기기 내부 통계·프로파일 갱신 방식입니다. 유효 반복 2회만으로 정밀 개인화나 e1RM 신뢰성이 확보되지 않습니다.')}</div>
+        <div class="disclaimer-note">${escapeHtml(profile?.noteKo || '개인 학습은 기기 내부 통계·프로파일 갱신 방식입니다. 데모·중량 미입력·미보정·추적 부족 기록은 학습에서 자동 제외됩니다.')}</div>
       </div>
     </div>
 
@@ -240,17 +304,42 @@ export function renderAITab(container, state, callbacks = {}) {
 
   renderLVScatterSVG(container.querySelector('#lvScatterBox'), profile?.lvProfile);
 
+  // Wire interactive LVP load prediction slider
+  const lvpRng = container.querySelector('#rngLvpLoad');
+  const lvpLbl = container.querySelector('#lblLvpLoad');
+  const lvpPred = container.querySelector('#lblLvpPred');
+  const updateLvpPred = () => {
+    if (!lvpRng || !lvpPred || !lv?.predictVelocityWithBand) return;
+    const w = Number(lvpRng.value);
+    if (lvpLbl) lvpLbl.textContent = `${w} kg`;
+    const b = lv.predictVelocityWithBand(w);
+    lvpPred.textContent = `예측 상승속도 ${Math.max(0, b.vel).toFixed(2)} m/s (±${Math.max(0.02, b.stdErr).toFixed(2)})`;
+  };
+  updateLvpPred();
+  lvpRng?.addEventListener('input', updateLvpPred);
+
   const emitSubj = () => {
     const rpeRaw = container.querySelector('#selSubjRpe')?.value;
     const rirRaw = container.querySelector('#selSubjRir')?.value;
     const condRaw = container.querySelector('#selSubjCond')?.value;
+    const targetRepsRaw = container.querySelector('#inpSubjTargetReps')?.value;
+    const goalRaw = container.querySelector('#selSubjGoal')?.value;
+    const restRaw = container.querySelector('#inpSubjRestSec')?.value;
+    const plateRaw = container.querySelector('#selSubjPlateStep')?.value;
     onUpdateSubjective?.({
       rpe: rpeRaw !== '' ? Number(rpeRaw) : null,
       rir: rirRaw !== '' ? Number(rirRaw) : null,
       condition: condRaw || null,
+      targetReps: targetRepsRaw !== '' ? Number(targetRepsRaw) : null,
+      goal: goalRaw || 'hypertrophy',
+      restSec: restRaw !== '' ? Number(restRaw) : null,
+      plateStepKg: plateRaw !== '' ? Number(plateRaw) : 2.5,
     });
   };
-  container.querySelector('#selSubjRpe')?.addEventListener('change', emitSubj);
-  container.querySelector('#selSubjRir')?.addEventListener('change', emitSubj);
-  container.querySelector('#selSubjCond')?.addEventListener('change', emitSubj);
+  ['#selSubjRpe', '#selSubjRir', '#selSubjCond', '#selSubjGoal', '#selSubjPlateStep'].forEach((id) => {
+    container.querySelector(id)?.addEventListener('change', emitSubj);
+  });
+  ['#inpSubjTargetReps', '#inpSubjRestSec'].forEach((id) => {
+    container.querySelector(id)?.addEventListener('change', emitSubj);
+  });
 }

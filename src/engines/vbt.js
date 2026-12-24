@@ -111,6 +111,7 @@ export function computeKinematics(frames, calibration = null, options = {}) {
     times,
     axisUnit,
     rawAxialPx,
+    rawPerpPx,
     medianAxialPx,
     smoothUpPx,
     smoothXPx,
@@ -547,6 +548,20 @@ export function computeVBTMetrics(frames, reps, calibration = null, loadKg = nul
   const hasLoad = canUseLoad && Number.isFinite(loadKg) && loadKg > 0;
   const mPerPx = hasCal ? calibration.mmPerPx / 1000 : null;
 
+  const preRepRoms = reps.map((rep) => {
+    if (Number.isFinite(rep.romPx) && rep.romPx > 0) return rep.romPx;
+    const cs = rep.concentricStartFrame;
+    const ce = rep.concentricEndFrame;
+    if (cs === null || ce === null || ce < cs) return 0;
+    const ys = [];
+    for (let i = cs; i <= ce; i++) {
+      const val = kinematics.medianAxialPx[i];
+      if (frames[i]?.tracked && val !== null && Number.isFinite(val)) ys.push(val);
+    }
+    return ys.length >= 2 ? Math.max(...ys) - Math.min(...ys) : 0;
+  }).filter((v) => v > 0);
+  const medRomPx = computeMedian(preRepRoms) || 0;
+
   const enrichedReps = reps.map((rep) => {
     const cStart = rep.concentricStartFrame;
     const cEnd = rep.concentricEndFrame;
@@ -555,20 +570,25 @@ export function computeVBTMetrics(frames, reps, calibration = null, loadKg = nul
 
     // Ensure coverage metrics exist even if reps were passed directly to computeVBTMetrics
     const cov = evaluateRepCoverage(rep, frames, times);
-    const isIncomplete = Boolean(
-      rep.isIncomplete ||
-      !cov.boundariesValid ||
-      cov.concentricCoverageRatio < MIN_CONC_COVERAGE ||
-      cov.maxConcentricGapSec > MAX_BRIDGE_GAP_SEC + 1e-4
-    );
+    const concConfs = [];
+    if (cStart !== null && cEnd !== null && cEnd >= cStart) {
+      for (let i = cStart; i <= cEnd; i++) {
+        if (frames[i]?.tracked && Number.isFinite(frames[i].confidence)) concConfs.push(frames[i].confidence);
+      }
+    }
+    const meanConcentricConf = concConfs.length > 0 ? computeMean(concConfs) : null;
 
     const concVels = [];
+    const pureConcVels = [];
     const concAccs = [];
     if (cStart !== null && cEnd !== null && cEnd >= cStart) {
       for (let i = cStart; i <= cEnd; i++) {
         if (!frames[i]?.tracked) continue;
         const v = kinematics.vyMs[i];
-        if (v !== null && v > 0) concVels.push(v);
+        if (v !== null && v > 0) {
+          concVels.push(v);
+          if (v > 0.05) pureConcVels.push(v);
+        }
         const a = kinematics.accMs2[i];
         if (a !== null) concAccs.push(a);
       }
@@ -589,15 +609,18 @@ export function computeVBTMetrics(frames, reps, calibration = null, loadKg = nul
     // Compute exact ROM using median-cleaned (non-shrunk) axial positions
     let romPx = 0;
     let netDispPx = 0;
+    let horizSpanPx = 0;
     if (cStart !== null && cEnd !== null && cEnd >= cStart) {
       const ys = [];
+      const xs = [];
       for (let i = cStart; i <= cEnd; i++) {
         const val = kinematics.medianAxialPx[i];
+        const perp = kinematics.rawPerpPx?.[i];
         if (frames[i]?.tracked && val !== null && Number.isFinite(val)) ys.push(val);
+        if (frames[i]?.tracked && perp !== null && Number.isFinite(perp)) xs.push(perp);
       }
-      if (ys.length >= 2) {
-        romPx = Math.max(...ys) - Math.min(...ys);
-      }
+      if (ys.length >= 2) romPx = Math.max(...ys) - Math.min(...ys);
+      if (xs.length >= 2) horizSpanPx = Math.max(...xs) - Math.min(...xs);
       const yStart = kinematics.medianAxialPx[cStart];
       const yEnd = kinematics.medianAxialPx[cEnd];
       if (yStart !== null && yEnd !== null && Number.isFinite(yStart) && Number.isFinite(yEnd)) {
@@ -608,12 +631,49 @@ export function computeVBTMetrics(frames, reps, calibration = null, loadKg = nul
     }
 
     const romCm = hasCal && !axisRequiredMissing ? toRealWorldCm(romPx, calibration) : null;
+    const peakVelRaw = hasCal && !axisRequiredMissing && concVels.length > 0 ? Math.max(...concVels) : null;
+
+    // False-rep sanity gating (prevents 12-rep noise/unrack/glitch inflation)
+    const isEdgeRep = rep.repIndex === 1 || rep.repIndex === reps.length;
+    const isEccFirst = exerciseConfig?.phaseOrder === 'eccentric_first';
+    const isManual = Boolean(rep.isManual);
+    let invalidReason = rep.invalidReason || null;
+
+    if (!cov.boundariesValid) invalidReason = 'boundary_lost';
+    else if (cov.concentricCoverageRatio < MIN_CONC_COVERAGE) invalidReason = 'low_coverage';
+    else if (cov.maxConcentricGapSec > MAX_BRIDGE_GAP_SEC + 1e-4) invalidReason = 'gap_too_long';
+    else if (!isManual && meanConcentricConf !== null && meanConcentricConf < 0.62) invalidReason = 'low_confidence';
+    else if (!isManual && concentricDuration !== null && concentricDuration < 0.16 && exerciseConfig?.phaseOrder !== 'jump') invalidReason = 'too_short';
+    else if (!isManual && peakVelRaw !== null && peakVelRaw > 4.2 && exerciseConfig?.phaseOrder !== 'jump') invalidReason = 'velocity_spike';
+    else if (
+      !isManual &&
+      romCm !== null &&
+      Array.isArray(exerciseConfig?.typicalRomCm) &&
+      exerciseConfig.supportsLoadRecommendation &&
+      romCm < Math.max(8, exerciseConfig.typicalRomCm[0] * 0.35)
+    ) {
+      invalidReason = 'insufficient_rom';
+    } else if (
+      !isManual &&
+      isEccFirst &&
+      isEdgeRep &&
+      reps.length >= 2 &&
+      romPx > 0 &&
+      medRomPx > 0 &&
+      horizSpanPx > 1.45 * romPx &&
+      romPx < medRomPx * 0.72
+    ) {
+      invalidReason = 'unrack_or_rack';
+    }
+
+    const isIncomplete = Boolean(rep.isIncomplete || invalidReason !== null);
 
     // B03 / T13: True mean concentric velocity = net displacement (m) / total concentric elapsed time (s)
     // meanPositiveVel is kept separately as mean of positive instantaneous samples.
     const validForVel = !isIncomplete && hasCal && !axisRequiredMissing && concentricDuration !== null && concentricDuration > 0.01 && netDispPx > 2;
     const meanConcentricVel = validForVel ? (netDispPx * mPerPx) / concentricDuration : null;
     const meanPositiveVel = !isIncomplete && hasCal && !axisRequiredMissing ? computeMean(concVels) : null;
+    const meanPureMovementVel = !isIncomplete && hasCal && !axisRequiredMissing ? computeMean(pureConcVels) : null;
     const peakConcentricVel = !isIncomplete && hasCal && !axisRequiredMissing && concVels.length > 0 ? Math.max(...concVels) : null;
 
     let minConcentricVel = null;
@@ -641,14 +701,18 @@ export function computeVBTMetrics(frames, reps, calibration = null, loadKg = nul
       concentricCoverageRatio: cov.concentricCoverageRatio,
       maxConcentricGapSec: cov.maxConcentricGapSec,
       boundariesValid: cov.boundariesValid,
+      meanConcentricConf,
       isIncomplete,
+      invalidReason,
       romPx,
       romCm,
+      horizSpanPx,
       durationSec: Math.max(0, times[rep.endFrame] - times[rep.startFrame]),
       concentricDuration,
       eccentricDuration,
       meanConcentricVel,
       meanPositiveVel,
+      meanPureMovementVel,
       peakConcentricVel,
       minConcentricVel,
       peak90Vel,
@@ -676,8 +740,16 @@ export function computeVBTMetrics(frames, reps, calibration = null, loadKg = nul
     refVel = validConcReps[0].meanConcentricVel;
   }
 
+  const firstValid = validConcReps.length > 0 ? validConcReps[0] : null;
   const lastValid = validConcReps.length > 0 ? validConcReps[validConcReps.length - 1] : null;
+  const firstRepMeanVel = firstValid ? firstValid.meanConcentricVel : null;
+  const lastRepMeanVel = lastValid ? lastValid.meanConcentricVel : null;
+  const validRoms = validConcReps.map((r) => r.romCm).filter((v) => Number.isFinite(v) && v > 0);
+  const romRetentionPct = validRoms.length >= 2 && validRoms[0] > 0
+    ? Math.max(0, Math.min(120, (validRoms[validRoms.length - 1] / validRoms[0]) * 100))
+    : null;
   const setMeanVel = validConcReps.length > 0 ? computeMean(validConcReps.map((r) => r.meanConcentricVel)) : null;
+  const setMeanPureVel = validConcReps.length > 0 ? computeMean(validConcReps.map((r) => r.meanPureMovementVel)) : null;
   const setPeakVel = validConcReps.length > 0 ? Math.max(...validConcReps.map((r) => r.peakConcentricVel || 0)) : null;
   const setVelocityLossPct = validConcReps.length >= 2 && refVel && lastValid
     ? Math.max(0, ((refVel - lastValid.meanConcentricVel) / refVel) * 100)
@@ -686,6 +758,7 @@ export function computeVBTMetrics(frames, reps, calibration = null, loadKg = nul
   const setMeanPowerW = hasLoad && validConcReps.length > 0
     ? computeMean(validConcReps.map((r) => r.meanPowerW))
     : null;
+  const filteredOutCount = enrichedReps.filter((r) => r.isIncomplete).length;
 
   // e1RM estimate (only for supported free-weight lifts with qualified personal LV profile or standard MVT)
   let estimatedE1RM = null;
@@ -717,11 +790,16 @@ export function computeVBTMetrics(frames, reps, calibration = null, loadKg = nul
     summary: {
       totalReps: enrichedReps.length,
       validReps: validConcReps.length,
+      filteredOutCount,
       meanConcentricVel: setMeanVel,
+      meanPureMovementVel: setMeanPureVel,
+      firstRepMeanVel,
+      lastRepMeanVel,
       peakConcentricVel: setPeakVel,
       velocityLossPct: setVelocityLossPct,
       velocityLossDenominator: validConcReps.length >= 2 ? 'fastest_valid_rep' : null,
       meanRomCm: setRomCm,
+      romRetentionPct,
       meanPowerW: setMeanPowerW,
       estimatedE1RM,
       e1RMSource,

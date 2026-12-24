@@ -89,7 +89,17 @@ const state = {
   hudOpacity: 0.68,
   offlineStatus: { appReady: false, aiReady: false, aiCachedCount: 0, aiTotalCount: 0, labelKo: '확인 중' },
   poseStatusInfo: poseEngine.getStatusInfo(),
-  subjective: { rpe: null, rir: null, condition: null },
+  subjective: {
+    rpe: null,
+    rir: null,
+    condition: null,
+    targetReps: null,
+    goal: 'hypertrophy',
+    restSec: null,
+    plateStepKg: 2.5,
+  },
+  manualPoseOverrides: {},
+  manualPoseJoint: 'elbow',
   backupPreview: null,
   editingSessionId: null,
   tabScrollPos: {},
@@ -136,6 +146,9 @@ const state = {
     showHip: true,
     showTrunk: false,
     showAnkle: false,
+    showElbow: true,
+    showShoulder: true,
+    showForearm: false,
     bpMode: 'all',
     bpRep: 1,
     zoomStart: 0,
@@ -288,6 +301,7 @@ function buildAppShell() {
                 <div class="metric-cell"><span class="metric-cell-label">수평편차</span><span class="metric-cell-val yellow" id="qkErr">—</span></div>
               </div>
               <div class="mode-precision-note" id="modePrecisionNote"></div>
+              <button type="button" class="video-rec-banner" id="videoRecBanner" style="display:none;"></button>
 
               <!-- Analysis Mode (Fast Preview vs Precision) & Auto-Save -->
               <div class="analyze-mode-row">
@@ -362,6 +376,15 @@ function buildAppShell() {
                   <button id="btnClearRailAxis" class="btn btn-sm" type="button">축 지우기</button>
                   <button id="btnModeAngle" class="btn btn-sm" type="button">수동 관절각</button>
                   <button id="btnClearAngle" class="btn btn-sm" type="button">각도 지우기</button>
+                  <button id="btnModeManualPose" class="btn btn-sm" type="button">수동 관절 보정</button>
+                  <select id="selManualJoint" class="top-select" style="height:29px;" aria-label="보정할 관절 선택">
+                    <option value="shoulder">어깨</option>
+                    <option value="elbow" selected>팔꿈치</option>
+                    <option value="wrist">손목</option>
+                    <option value="hip">고관절</option>
+                    <option value="knee">무릎</option>
+                    <option value="ankle">발목</option>
+                  </select>
                   <label class="inline-field">
                     기준(mm)
                     <input id="inpRefMm" type="number" value="450" min="10" step="10" style="width:68px;" />
@@ -623,7 +646,7 @@ function updateQuickKPIs() {
   setHtml('qkMean', vbt?.meanConcentricVel !== null && vbt?.meanConcentricVel !== undefined ? vbt.meanConcentricVel.toFixed(2) : null, 'm/s');
   setHtml('qkPeak', vbt?.peakConcentricVel !== null && vbt?.peakConcentricVel !== undefined ? vbt.peakConcentricVel.toFixed(2) : null, 'm/s');
   setHtml('qkRom', vbt?.meanRomCm !== null && vbt?.meanRomCm !== undefined ? vbt.meanRomCm.toFixed(1) : null, 'cm');
-  setHtml('qkReps', vbt ? String(vbt.totalReps ?? '—') : null, '회');
+  setHtml('qkReps', vbt ? String(vbt.validReps ?? vbt.totalReps ?? '—') : null, '회');
   setHtml('qkLoss', vbt?.velocityLossPct !== null && vbt?.velocityLossPct !== undefined ? vbt.velocityLossPct.toFixed(1) : null, '%');
   // 수평편차 (cm) — falls back strictly to "—" when uncalibrated
   setHtml('qkErr', bp?.maxHorizontalDevCm !== null && bp?.maxHorizontalDevCm !== undefined ? bp.maxHorizontalDevCm.toFixed(1) : null, 'cm');
@@ -644,6 +667,28 @@ function updateQuickKPIs() {
       } else {
         note.className = 'mode-precision-note show';
         note.textContent = `🎯 정밀 분석 (${fps}fps · ${w}px${sec})`;
+      }
+    }
+  }
+
+  const recBanner = document.getElementById('videoRecBanner');
+  if (recBanner) {
+    const rec = state.analysis?.recommendation;
+    if (!rec) {
+      recBanner.style.display = 'none';
+      recBanner.textContent = '';
+    } else {
+      recBanner.style.display = 'flex';
+      if (rec.action === 'insufficient' || rec.action === 'unsupported') {
+        recBanner.className = 'video-rec-banner warn';
+        recBanner.textContent = `🤖 AI 추천 보류 — ${rec.primaryReasonKo || rec.actionLabelKo} (AI 탭 확인 ›)`;
+      } else if (rec.action === 'stop') {
+        recBanner.className = 'video-rec-banner danger';
+        recBanner.textContent = '🤖 AI 판단: 휴식 / 세트 종료 권장 (AI 탭 상세 ›)';
+      } else {
+        const sign = rec.deltaKg > 0 ? `+${rec.deltaKg}kg` : rec.deltaKg < 0 ? `${rec.deltaKg}kg` : '유지';
+        recBanner.className = `video-rec-banner ${rec.action === 'increase' ? 'good' : rec.action === 'decrease' ? 'warn' : ''}`;
+        recBanner.textContent = `🤖 다음 세트 추천: ${rec.recommendedLoadKg}kg × ${rec.recommendedRepsRange ?? '—'} (${sign}) · AI 탭 ›`;
       }
     }
   }
@@ -786,12 +831,14 @@ function startPlaybackLoop() {
   }
 }
 
-async function playRepSegment(repIdx) {
-  const rep = state.analysis?.vbt?.reps?.[repIdx];
-  if (!rep) return;
+async function playFrameRange(startFrame, endFrame) {
+  if (!state.analysis?.frames?.length) return;
+  const maxIdx = state.analysis.frames.length - 1;
+  const sf = Math.max(0, Math.min(maxIdx, startFrame));
+  const ef = Math.max(sf, Math.min(maxIdx, endFrame));
   switchTab('video');
-  const startT = state.analysis.frames[rep.startFrame]?.time ?? 0;
-  state.playStopFrame = rep.endFrame;
+  const startT = state.analysis.frames[sf]?.time ?? 0;
+  state.playStopFrame = ef;
   await seekVideo(hiddenVideo, startT);
   hiddenVideo.playbackRate = state.playbackRate;
   await hiddenVideo.play().catch(() => {});
@@ -801,11 +848,18 @@ async function playRepSegment(repIdx) {
   startPlaybackLoop();
 }
 
+async function playRepSegment(repIdx) {
+  const rep = state.analysis?.vbt?.reps?.[repIdx];
+  if (!rep) return;
+  await playFrameRange(rep.startFrame, rep.endFrame);
+}
+
 function invalidateAnalysisResults(reason = '') {
   state.rawFrames = null;
   state.analysis = null;
   state.analysisId = null;
   state.manualBoundaries = null;
+  state.manualPoseOverrides = {};
   state.lastAnalysisMeta = null;
   const progWrap = document.getElementById('progressWrap');
   const progFill = document.getElementById('progressFill');
@@ -835,6 +889,7 @@ function recomputeAnalysis() {
     width: state.analysisWidth,
     height: state.analysisHeight,
     manualBoundaries: state.manualBoundaries,
+    manualPoseOverrides: state.manualPoseOverrides,
     personalProfile: state.personalProfile,
     stabilizationEnabled: state.stabilizationEnabled,
     railAxis: state.railAxis,
@@ -1014,6 +1069,8 @@ async function runAnalysis() {
   const runStride = isPreview ? 3 : (runFps >= 20 ? 2 : 1);
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
+  const exCfg = getExerciseProfile(state.exerciseId);
+  const plateRadiusPx = state.calibration?.diameterPx ? state.calibration.diameterPx / 2 : null;
   let res;
   try {
     res = await analyzeVideoFrames(hiddenVideo, {
@@ -1031,6 +1088,8 @@ async function runAnalysis() {
       enablePoseAI: state.poseAIEnabled,
       poseEngine,
       sideMode: state.sideMode,
+      preferUpper: exCfg.bodyRegion === 'upper',
+      plateRadiusPx,
       signal: state.analyzeSignal,
       onProgress: ({ pct, message }) => {
         if (state.activeJobId !== jobId) return;
@@ -1087,6 +1146,7 @@ async function runAnalysis() {
   state.analysisWidth = res.width;
   state.analysisHeight = res.height;
   state.manualBoundaries = null;
+  state.manualPoseOverrides = {};
   state.lastAnalysisMeta = {
     mode: isPreview ? 'preview' : 'precision',
     fps: runFps,
@@ -1115,6 +1175,7 @@ async function runAnalysis() {
 
   // Auto-save strictly for REAL (non-demo) videos when enabled & valid
   let savedNote = '';
+  const elig = state.analysis?.learningEligibility || { eligible: false, reasons: [] };
   if (state.autoSaveEnabled && !state.isDemoVideo && !res.initFailed && state.analysis) {
     try {
       await saveSession({
@@ -1124,6 +1185,8 @@ async function runAnalysis() {
         exerciseId: state.exerciseId,
         loadKg: state.loadKg,
         isDemo: false,
+        learningEligible: elig.eligible,
+        learningIneligibleReasons: elig.reasons,
         videoName: state.videoName,
         summary: state.analysis.vbt.summary,
         reps: state.analysis.vbt.reps,
@@ -1149,7 +1212,7 @@ async function runAnalysis() {
         },
       });
       await refreshSessionsAndProfile();
-      savedNote = ' · 자동 저장됨';
+      savedNote = elig.eligible ? ' · 자동 저장됨' : ` · 기록만 저장(학습 제외: ${elig.reasons[0] || '조건 미충족'})`;
     } catch {
       savedNote = ' (자동 저장 실패)';
     }
@@ -1157,7 +1220,7 @@ async function runAnalysis() {
     savedNote = ' · 데모(저장 제외)';
   }
 
-  showToast(`완료: 반복 ${state.analysis.vbt.summary.totalReps}회 · 추적 손실 ${state.analysis.lostSummary.lostFrameCount}프레임${savedNote}`);
+  showToast(`완료: 반복 ${state.analysis.vbt.summary.validReps ?? state.analysis.vbt.summary.totalReps}회 · 추적 손실 ${state.analysis.lostSummary.lostFrameCount}프레임${savedNote}`);
 }
 
 function setToolMode(mode) {
@@ -1362,6 +1425,18 @@ function bindCanvasPointerEvents() {
       } else {
         showToast('두 번째 보정 지점을 터치하세요.');
       }
+    } else if (state.toolMode === 'manual_pose') {
+      if (!state.rawFrames || !state.rawFrames.length) {
+        showToast('먼저 영상을 분석한 뒤 수동 관절 보정을 사용하세요.');
+        return;
+      }
+      const fi = Math.max(0, Math.min(state.rawFrames.length - 1, state.currentFrameIdx));
+      const jKey = state.manualPoseJoint || 'elbow';
+      if (!state.manualPoseOverrides) state.manualPoseOverrides = {};
+      if (!state.manualPoseOverrides[fi]) state.manualPoseOverrides[fi] = {};
+      state.manualPoseOverrides[fi][jKey] = { x: p.x, y: p.y };
+      recomputeAnalysis();
+      showToast(`#${fi} 프레임 [${jKey}] 관절 좌표 수동 보정 완료`);
     } else if (state.toolMode === 'angle') {
       state.manualAnglePts.push(p);
       if (state.manualAnglePts.length > 3) state.manualAnglePts = [p];
@@ -1404,6 +1479,7 @@ function refreshAnalysisTab() {
       await jumpToFrame(idx);
     },
     onPlayRep: (repIdx) => playRepSegment(repIdx),
+    onPlayRange: (sf, ef) => playFrameRange(sf, ef),
     onDeleteRep: (repIdx) => {
       const current = state.manualBoundaries || state.analysis.vbt.reps.map((r) => ({
         startFrame: r.startFrame,
@@ -1440,6 +1516,7 @@ function refreshAnalysisTab() {
         showToast('데모 영상은 운동 기록 및 개인 학습에 저장되지 않습니다.');
         return;
       }
+      const elig = state.analysis.learningEligibility || { eligible: false, reasons: [] };
       await saveSession({
         id: state.analysisId || undefined,
         analysisId: state.analysisId || null,
@@ -1447,6 +1524,8 @@ function refreshAnalysisTab() {
         exerciseId: state.exerciseId,
         loadKg: state.loadKg,
         isDemo: false,
+        learningEligible: elig.eligible,
+        learningIneligibleReasons: elig.reasons,
         videoName: state.videoName,
         summary: state.analysis.vbt.summary,
         reps: state.analysis.vbt.reps,
@@ -1464,7 +1543,9 @@ function refreshAnalysisTab() {
         calibration: state.calibration,
       });
       await refreshSessionsAndProfile();
-      showToast('운동 기록 저장 및 개인 프로파일 갱신 완료!');
+      showToast(elig.eligible
+        ? '운동 기록 저장 및 개인 프로파일 갱신 완료!'
+        : `기록만 저장 완료 (개인 학습 제외: ${elig.reasons.join(', ')})`);
     },
   });
 }
@@ -1588,9 +1669,23 @@ function bindUIEvents() {
   document.getElementById('selExercise').addEventListener('change', async (e) => {
     state.exerciseId = e.target.value;
     state.historyExerciseFilter = e.target.value;
+    const isUpper = getExerciseProfile(e.target.value).bodyRegion === 'upper';
+    state.chartOpts.showElbow = isUpper;
+    state.chartOpts.showShoulder = isUpper;
+    state.chartOpts.showKnee = !isUpper;
+    state.chartOpts.showHip = !isUpper;
     await refreshSessionsAndProfile();
+    if (state.rawFrames) recomputeAnalysis();
     if (state.activeTab === 'history') refreshHistoryTab();
     if (state.activeTab === 'ai') refreshAITab();
+  });
+  document.getElementById('videoRecBanner')?.addEventListener('click', () => switchTab('ai'));
+  document.getElementById('btnModeManualPose')?.addEventListener('click', () => {
+    setToolMode('manual_pose');
+    showToast(`보정할 관절(${state.manualPoseJoint}) 위치를 영상에서 터치하세요.`);
+  });
+  document.getElementById('selManualJoint')?.addEventListener('change', (e) => {
+    state.manualPoseJoint = e.target.value;
   });
   document.getElementById('inpLoadKg').addEventListener('input', (e) => {
     const v = Number(e.target.value);
