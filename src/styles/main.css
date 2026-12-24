@@ -265,13 +265,34 @@ html, body {
   min-height: 240px;
 }
 
-.canvas-wrapper canvas {
+.canvas-wrapper canvas,
+.canvas-wrapper .stage-video-canvas {
   display: block;
   width: 100%;
   height: auto;
   max-height: 62vh;
   object-fit: contain;
   cursor: crosshair;
+}
+.canvas-wrapper .stage-video-canvas {
+  pointer-events: none;
+}
+.canvas-wrapper .stage-overlay-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  object-fit: contain;
+  background: transparent;
+  cursor: crosshair;
+}
+#stageWrapper:fullscreen .stage-video-canvas,
+#stageWrapper:fullscreen .stage-overlay-canvas {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  object-fit: contain;
 }
 
 .canvas-empty {
@@ -1452,6 +1473,48 @@ table.data-table tr.incomplete td {
   border-color: rgba(239, 68, 68, 0.45);
   background: rgba(239, 68, 68, 0.12);
   color: var(--red);
+}
+
+.analysis-error-banner {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.analysis-error-title {
+  color: var(--red);
+  font-size: 13px;
+  font-weight: 800;
+}
+.analysis-error-msg {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.analysis-error-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--yellow);
+}
+.analysis-error-raw {
+  font-family: ui-monospace, monospace;
+  font-size: 10px;
+  color: var(--muted);
+  word-break: break-word;
+}
+.analysis-error-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.analysis-error-actions .btn {
+  min-height: 40px;
 }
 
 

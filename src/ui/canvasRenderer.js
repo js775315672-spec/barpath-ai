@@ -21,6 +21,8 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
     forceLocked = null,
     overrideLastValidAnchor = null,
     forExport = false,
+    videoDisplayCtx = null,
+    allowLoupePixels = true,
   } = options;
 
   const analysis = state.analysis;
@@ -28,6 +30,7 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
   const overlays = state.overlays || {};
   const isLocked = forceLocked !== null ? forceLocked : Boolean(state.barbellLock);
   const showCompare = forceLocked === null && !forExport && Boolean(state.compareMode);
+  const separatedLayers = Boolean(videoDisplayCtx);
 
   // Offscreen buffer for analyzed frame when split compare is active
   const drawAnalyzed = (targetCtx, lockEnabled) => {
@@ -46,13 +49,30 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
         }
       }
       const anchor = resolveLockAnchor(frame, lastAnchor, width, height);
-      const tf = renderBarbellLockedFrame(targetCtx, sourceCanvas, width, height, {
-        anchor,
-        zoom: state.lockZoom ?? 1.15,
-        blurMargins: state.blurMargins !== false,
-      });
-      mapX = tf.toScreenX;
-      mapY = tf.toScreenY;
+      if (separatedLayers) {
+        const tf = renderBarbellLockedFrame(videoDisplayCtx, sourceCanvas, width, height, {
+          anchor,
+          zoom: state.lockZoom ?? 1.15,
+          blurMargins: state.blurMargins !== false,
+        });
+        mapX = tf.toScreenX;
+        mapY = tf.toScreenY;
+        targetCtx.clearRect(0, 0, width, height);
+      } else {
+        const tf = renderBarbellLockedFrame(targetCtx, sourceCanvas, width, height, {
+          anchor,
+          zoom: state.lockZoom ?? 1.15,
+          blurMargins: state.blurMargins !== false,
+        });
+        mapX = tf.toScreenX;
+        mapY = tf.toScreenY;
+      }
+    } else if (separatedLayers) {
+      videoDisplayCtx.save();
+      videoDisplayCtx.clearRect(0, 0, width, height);
+      videoDisplayCtx.drawImage(sourceCanvas, 0, 0, width, height);
+      videoDisplayCtx.restore();
+      targetCtx.clearRect(0, 0, width, height);
     } else {
       targetCtx.save();
       targetCtx.clearRect(0, 0, width, height);
@@ -500,18 +520,78 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
   };
 
   if (showCompare) {
-    const rightBuf = document.createElement('canvas');
-    rightBuf.width = width;
-    rightBuf.height = height;
-    const rCtx = rightBuf.getContext('2d');
-    drawAnalyzed(rCtx, isLocked);
-    renderComparisonFrame(ctx, sourceCanvas, rightBuf, width, height, state.compareSplit ?? 0.5);
+    if (separatedLayers) {
+      const splitX = Math.max(0, Math.min(width, Math.round(width * (state.compareSplit ?? 0.5))));
+      const rightVideoBuf = document.createElement('canvas');
+      rightVideoBuf.width = width;
+      rightVideoBuf.height = height;
+      const rvCtx = rightVideoBuf.getContext('2d');
+      let mapX = (x) => x;
+      let mapY = (y) => y;
+      if (isLocked) {
+        let lastAnchor = overrideLastValidAnchor;
+        if (!lastAnchor && analysis?.frames) {
+          for (let k = frameIdx; k >= 0; k--) {
+            const fk = analysis.frames[k];
+            if (fk?.tracked && Number.isFinite(fk.rawX) && Number.isFinite(fk.rawY)) {
+              lastAnchor = { x: fk.rawX, y: fk.rawY };
+              break;
+            }
+          }
+        }
+        const anchor = resolveLockAnchor(frame, lastAnchor, width, height);
+        const tf = renderBarbellLockedFrame(rvCtx, sourceCanvas, width, height, {
+          anchor,
+          zoom: state.lockZoom ?? 1.15,
+          blurMargins: state.blurMargins !== false,
+        });
+        mapX = tf.toScreenX;
+        mapY = tf.toScreenY;
+      } else {
+        rvCtx.drawImage(sourceCanvas, 0, 0, width, height);
+      }
+      renderComparisonFrame(videoDisplayCtx, sourceCanvas, rightVideoBuf, width, height, state.compareSplit ?? 0.5);
+
+      ctx.save();
+      ctx.clearRect(0, 0, width, height);
+      ctx.beginPath();
+      ctx.rect(splitX, 0, width - splitX, height);
+      ctx.clip();
+      // Draw overlays only on right half without re-painting video pixels onto overlay canvas
+      const overlayTmp = document.createElement('canvas');
+      overlayTmp.width = width;
+      overlayTmp.height = height;
+      const otCtx = overlayTmp.getContext('2d');
+      // Temporarily reuse drawAnalyzed with videoDisplayCtx cleared off into dummy? Simply copy video then overlay?
+      // Better: draw on otCtx with a no-op video base using separatedLayers trick
+      const noopBuf = document.createElement('canvas');
+      noopBuf.width = 1;
+      noopBuf.height = 1;
+      const noopCtx = noopBuf.getContext('2d');
+      renderOverlayFrame(otCtx, noopBuf, width, height, frameIdx, { ...state, compareMode: false }, {
+        ...options,
+        videoDisplayCtx: noopCtx,
+        forceLocked: isLocked,
+        allowLoupePixels: false,
+      });
+      void mapX; void mapY;
+      ctx.drawImage(overlayTmp, 0, 0);
+      ctx.restore();
+    } else {
+      const rightBuf = document.createElement('canvas');
+      rightBuf.width = width;
+      rightBuf.height = height;
+      const rCtx = rightBuf.getContext('2d');
+      drawAnalyzed(rCtx, isLocked);
+      renderComparisonFrame(ctx, sourceCanvas, rightBuf, width, height, state.compareSplit ?? 0.5);
+    }
   } else {
     drawAnalyzed(ctx, isLocked);
   }
 
-  // 11. Precision 3x Magnifier Loupe (editing only)
+  // 11. Precision 3x Magnifier Loupe (editing only; skipped if allowLoupePixels === false to avoid tainting overlay canvas)
   if (
+    allowLoupePixels &&
     !forceLocked &&
     !forExport &&
     state.loupePos &&

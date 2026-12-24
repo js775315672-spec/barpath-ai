@@ -161,8 +161,15 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
-  const url = new URL(req.url);
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
   if (url.origin !== self.location.origin) return;
+  if (req.headers.has('range') || req.destination === 'video' || req.destination === 'audio') return;
 
   const isNavigate = req.mode === 'navigate' || (req.headers.get('accept') || '').includes('text/html');
   const isMediaPipe = url.pathname.includes('/mediapipe-chunks/') || url.pathname.includes('/mediapipe/');

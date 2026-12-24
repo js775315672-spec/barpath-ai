@@ -5,10 +5,18 @@ import { detectPlateCandidates, estimatePlateRadiusAtPoint, extractGrayscale } f
 import { PoseAIEngine, computeManualAngle } from './engines/poseAI.js';
 import {
   analyzeVideoFrames,
+  checkRemoteVideoCORS,
+  classifyPixelAccessError,
   drawVideoFrameRotated,
+  extractFrameGrayscaleSafe,
   getRotatedDimensions,
+  materializeSafeLocalBlob,
   pickSupportedVideoMimeType,
+  prepareVideoElement,
+  releaseVideoElement,
   seekVideo,
+  validatePixelAccess,
+  waitForDecodedFrame,
 } from './engines/videoEngine.js';
 import { runPostProcessing } from './engines/pipeline.js';
 import {
@@ -154,20 +162,108 @@ const state = {
     zoomStart: 0,
     zoomEnd: 100,
   },
+  videoSourceType: 'local_file', // 'local_file' | 'local_blob' | 'remote_url'
+  pixelAccessStatus: null,
 };
 
-const hiddenVideo = document.createElement('video');
-hiddenVideo.playsInline = true;
-hiddenVideo.muted = true;
-hiddenVideo.preload = 'auto';
-
-const sourceBufCanvas = document.createElement('canvas');
-sourceBufCanvas.width = 640;
-sourceBufCanvas.height = 480;
-const sourceBufCtx = sourceBufCanvas.getContext('2d', { willReadFrequently: true });
-
+let activeVideo = prepareVideoElement({ isRemoteUrl: false });
+let videoDisplayCanvas = null;
+let videoDisplayCtx = null;
 let displayCanvas = null;
 let displayCtx = null;
+let videoFrameBufCanvas = document.createElement('canvas');
+videoFrameBufCanvas.width = 640;
+videoFrameBufCanvas.height = 480;
+let videoFrameBufCtx = videoFrameBufCanvas.getContext('2d');
+const pendingRevokeUrls = new Set();
+
+function safeRevokeObjectUrl(url) {
+  if (!url || !String(url).startsWith('blob:')) return;
+  if (state.analyzing || state.exporting || url === state.videoUrl) {
+    pendingRevokeUrls.add(url);
+    return;
+  }
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+    // ignore
+  }
+}
+
+function flushPendingRevokeUrls() {
+  if (state.analyzing || state.exporting) return;
+  for (const url of Array.from(pendingRevokeUrls)) {
+    if (url !== state.videoUrl) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+      pendingRevokeUrls.delete(url);
+    }
+  }
+}
+
+function recreateVideoDisplayCanvases(w = state.analysisWidth, h = state.analysisHeight) {
+  const safeW = Math.max(1, Math.round(Number.isFinite(w) ? w : 640));
+  const safeH = Math.max(1, Math.round(Number.isFinite(h) ? h : 480));
+  // Recreate offscreen display frame buffer (never clears taint via clearRect)
+  videoFrameBufCanvas = document.createElement('canvas');
+  videoFrameBufCanvas.width = safeW;
+  videoFrameBufCanvas.height = safeH;
+  videoFrameBufCtx = videoFrameBufCanvas.getContext('2d');
+
+  // Recreate visible video display canvas cleanly in DOM
+  const existing = document.getElementById('videoDisplayCanvas');
+  if (existing && existing.parentNode) {
+    const fresh = document.createElement('canvas');
+    fresh.id = 'videoDisplayCanvas';
+    fresh.className = 'stage-video-canvas';
+    fresh.width = safeW;
+    fresh.height = safeH;
+    existing.parentNode.replaceChild(fresh, existing);
+    videoDisplayCanvas = fresh;
+    videoDisplayCtx = fresh.getContext('2d');
+  } else if (existing) {
+    existing.width = safeW;
+    existing.height = safeH;
+    videoDisplayCanvas = existing;
+    videoDisplayCtx = existing.getContext('2d');
+  }
+}
+
+function renderErrorBanner(errInfo) {
+  const box = document.getElementById('analysisErrorBanner');
+  if (!box) return;
+  if (!errInfo) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  const title = errInfo.titleKo || errInfo.errorTitle || '영상 분석 실패';
+  const msg = errInfo.messageKo || errInfo.errorMessage || '분석을 진행할 수 없습니다.';
+  const hint = errInfo.hintKo || errInfo.errorHint || '';
+  const raw = errInfo.rawMessage || errInfo.rawError || '';
+  const esc = (s) => String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  box.style.display = 'flex';
+  box.innerHTML = `
+    <div class="analysis-error-title">⚠ ${esc(title)}</div>
+    <div class="analysis-error-msg">${esc(msg)}</div>
+    ${hint ? `<div class="analysis-error-hint">해결 방법: ${esc(hint)}</div>` : ''}
+    ${raw ? `<div class="analysis-error-raw">세부 오류: ${esc(raw)}</div>` : ''}
+    <div class="analysis-error-actions">
+      <button type="button" class="btn btn-sm btn-primary" id="btnErrPickLocal">로컬 영상 다시 선택</button>
+      <button type="button" class="btn btn-sm" id="btnErrDismiss">닫기</button>
+    </div>
+  `;
+  document.getElementById('btnErrPickLocal')?.addEventListener('click', () => {
+    document.getElementById('inpVideoFile')?.click();
+  });
+  document.getElementById('btnErrDismiss')?.addEventListener('click', () => {
+    renderErrorBanner(null);
+  });
+}
+
 let rafId = null;
 let vfcId = null;
 let cameraStream = null;
@@ -225,7 +321,8 @@ function buildAppShell() {
 
               <!-- Video Stage with overlaid status, interactive calibration shortcut, and top-right fullscreen icon -->
               <div class="canvas-wrapper" id="stageWrapper">
-                <canvas id="mainCanvas" width="640" height="480"></canvas>
+                <canvas id="videoDisplayCanvas" class="stage-video-canvas" width="640" height="480" aria-hidden="true"></canvas>
+                <canvas id="mainCanvas" class="stage-overlay-canvas" width="640" height="480"></canvas>
                 <div class="mode-banner" id="modeBanner">
                   <span class="status-chip" id="chipStatus">대기</span>
                   <div class="mode-banner-right">
@@ -311,6 +408,8 @@ function buildAppShell() {
                 </div>
                 <button type="button" class="btn btn-sm active" id="btnToggleAutoSave" style="height:30px; font-size:11px;">자동 저장 ON</button>
               </div>
+
+              <div id="analysisErrorBanner" class="analysis-error-banner" style="display:none;" role="alert"></div>
 
               <!-- Primary Analyze / Stop CTA -->
               <div class="cta-main-row">
@@ -521,6 +620,8 @@ function buildAppShell() {
     <div id="toastBox" class="toast" role="status" aria-live="polite"></div>
   `;
 
+  videoDisplayCanvas = document.getElementById('videoDisplayCanvas');
+  videoDisplayCtx = videoDisplayCanvas ? videoDisplayCanvas.getContext('2d') : null;
   displayCanvas = document.getElementById('mainCanvas');
   displayCtx = displayCanvas.getContext('2d');
 }
@@ -533,14 +634,25 @@ function drawCurrentFrame() {
     displayCanvas.width = w;
     displayCanvas.height = h;
   }
-  if (sourceBufCanvas.width !== w || sourceBufCanvas.height !== h) {
-    sourceBufCanvas.width = w;
-    sourceBufCanvas.height = h;
+  if (videoDisplayCanvas && (videoDisplayCanvas.width !== w || videoDisplayCanvas.height !== h)) {
+    videoDisplayCanvas.width = w;
+    videoDisplayCanvas.height = h;
   }
-  if (hiddenVideo.readyState >= 2) {
-    drawVideoFrameRotated(sourceBufCtx, hiddenVideo, w, h, state.rotationDeg);
+  if (videoFrameBufCanvas.width !== w || videoFrameBufCanvas.height !== h) {
+    videoFrameBufCanvas.width = w;
+    videoFrameBufCanvas.height = h;
   }
-  renderOverlayFrame(displayCtx, sourceBufCanvas, w, h, state.currentFrameIdx, state);
+  if (activeVideo.readyState >= 2) {
+    try {
+      drawVideoFrameRotated(videoFrameBufCtx, activeVideo, w, h, state.rotationDeg);
+    } catch {
+      // keep display safe if frame temporarily unavailable
+    }
+  }
+  renderOverlayFrame(displayCtx, videoFrameBufCanvas, w, h, state.currentFrameIdx, state, {
+    videoDisplayCtx,
+    allowLoupePixels: state.pixelAccessStatus ? state.pixelAccessStatus.ok !== false : true,
+  });
 }
 
 function updateStatusBadges() {
@@ -739,7 +851,7 @@ function updateTimeReadout(overrideTime = null) {
   const el = document.getElementById('timeReadout');
   const topEl = document.getElementById('topTimeReadout');
   const scrub = document.getElementById('timelineScrubber');
-  const cur = overrideTime !== null && Number.isFinite(overrideTime) ? overrideTime : (hiddenVideo.currentTime || 0);
+  const cur = overrideTime !== null && Number.isFinite(overrideTime) ? overrideTime : (activeVideo.currentTime || 0);
   state.currentVideoTime = cur;
   const dur = state.duration || 0;
   const frameSuffix = state.analysis?.frames?.length
@@ -776,7 +888,7 @@ async function jumpToFrame(idx) {
   const t = state.analysis.frames[clamped].time ?? 0;
   state.currentVideoTime = t;
   pauseVideo();
-  await seekVideo(hiddenVideo, t);
+  await seekVideo(activeVideo, t);
   updateTimeReadout(t);
   updateStatusBadges();
   drawCurrentFrame();
@@ -788,15 +900,15 @@ async function jumpToFrame(idx) {
 function pauseVideo() {
   state.isPlaying = false;
   state.playStopFrame = null;
-  hiddenVideo.pause();
+  activeVideo.pause();
   const btn = document.getElementById('btnPlayPause');
   if (btn) btn.textContent = '▶ 재생';
   if (rafId) {
     cancelAnimationFrame(rafId);
     rafId = null;
   }
-  if (vfcId !== null && typeof hiddenVideo.cancelVideoFrameCallback === 'function') {
-    hiddenVideo.cancelVideoFrameCallback(vfcId);
+  if (vfcId !== null && typeof activeVideo.cancelVideoFrameCallback === 'function') {
+    activeVideo.cancelVideoFrameCallback(vfcId);
     vfcId = null;
   }
 }
@@ -804,7 +916,7 @@ function pauseVideo() {
 function startPlaybackLoop() {
   const onFrame = (mediaTime) => {
     if (!state.isPlaying) return;
-    const t = Number.isFinite(mediaTime) ? mediaTime : (hiddenVideo.currentTime || 0);
+    const t = Number.isFinite(mediaTime) ? mediaTime : (activeVideo.currentTime || 0);
     syncFrameIndexFromTime(t);
     updateTimeReadout(t);
     updateStatusBadges();
@@ -813,21 +925,21 @@ function startPlaybackLoop() {
       pauseVideo();
       return;
     }
-    if (hiddenVideo.ended) {
+    if (activeVideo.ended) {
       pauseVideo();
       return;
     }
-    if (typeof hiddenVideo.requestVideoFrameCallback === 'function') {
-      vfcId = hiddenVideo.requestVideoFrameCallback((_now, meta) => onFrame(meta?.mediaTime));
+    if (typeof activeVideo.requestVideoFrameCallback === 'function') {
+      vfcId = activeVideo.requestVideoFrameCallback((_now, meta) => onFrame(meta?.mediaTime));
     } else {
-      rafId = requestAnimationFrame(() => onFrame(hiddenVideo.currentTime));
+      rafId = requestAnimationFrame(() => onFrame(activeVideo.currentTime));
     }
   };
 
-  if (typeof hiddenVideo.requestVideoFrameCallback === 'function') {
-    vfcId = hiddenVideo.requestVideoFrameCallback((_now, meta) => onFrame(meta?.mediaTime));
+  if (typeof activeVideo.requestVideoFrameCallback === 'function') {
+    vfcId = activeVideo.requestVideoFrameCallback((_now, meta) => onFrame(meta?.mediaTime));
   } else {
-    rafId = requestAnimationFrame(() => onFrame(hiddenVideo.currentTime));
+    rafId = requestAnimationFrame(() => onFrame(activeVideo.currentTime));
   }
 }
 
@@ -839,9 +951,9 @@ async function playFrameRange(startFrame, endFrame) {
   switchTab('video');
   const startT = state.analysis.frames[sf]?.time ?? 0;
   state.playStopFrame = ef;
-  await seekVideo(hiddenVideo, startT);
-  hiddenVideo.playbackRate = state.playbackRate;
-  await hiddenVideo.play().catch(() => {});
+  await seekVideo(activeVideo, startT);
+  activeVideo.playbackRate = state.playbackRate;
+  await activeVideo.play().catch(() => {});
   state.isPlaying = true;
   const btn = document.getElementById('btnPlayPause');
   if (btn) btn.textContent = '⏸ 일시정지';
@@ -910,42 +1022,75 @@ function recomputeAnalysis() {
   if (state.activeTab === 'ai') refreshAITab();
 }
 
-async function loadVideoSource(fileOrBlob, name, meta = {}) {
-  if (state.analyzing || state.exporting) {
-    showToast('진행 중인 작업이 끝난 뒤 영상을 변경하세요 (중지 버튼 사용 가능).');
-    return;
-  }
-  pauseVideo();
-  const nextUrl = URL.createObjectURL(fileOrBlob);
-  const probe = document.createElement('video');
-  probe.preload = 'metadata';
-  probe.muted = true;
-  probe.src = nextUrl;
-
-  const ok = await new Promise((resolve) => {
-    const done = (val) => {
-      probe.onloadedmetadata = null;
-      probe.onerror = null;
+async function probeVideoMetadataAndDuration(video, meta = {}) {
+  const loaded = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      resolve(val);
+      video.removeEventListener('loadedmetadata', onOk);
+      video.removeEventListener('error', onErr);
+      resolve(ok);
     };
-    const timer = setTimeout(() => done(false), 6000);
-    probe.onloadedmetadata = () => done(true);
-    probe.onerror = () => done(false);
+    const onOk = () => finish(true);
+    const onErr = () => finish(false);
+    const timer = setTimeout(() => finish(video.readyState >= 1), 6500);
+    video.addEventListener('loadedmetadata', onOk);
+    video.addEventListener('error', onErr);
+    if (video.readyState >= 1) finish(true);
   });
+  if (!loaded) return { ok: false };
 
-  if (!ok) {
-    URL.revokeObjectURL(nextUrl);
-    showToast('영상을 열 수 없습니다. 손상되었거나 지원하지 않는 형식입니다.');
-    return;
+  // Some MediaRecorder WebM streams report Infinity duration in Chromium until seeking past EOF.
+  if (
+    (!Number.isFinite(video.duration) || video.duration <= 0) &&
+    !(Number.isFinite(meta.durationSec) && meta.durationSec > 0)
+  ) {
+    await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        video.removeEventListener('durationchange', onProbeChange);
+        video.removeEventListener('timeupdate', onProbeChange);
+        video.removeEventListener('seeked', finish);
+        video.removeEventListener('error', finish);
+        resolve();
+      };
+      const onProbeChange = () => {
+        if (Number.isFinite(video.duration) && video.duration > 0) finish();
+      };
+      const timer = setTimeout(finish, 1500);
+      video.addEventListener('durationchange', onProbeChange);
+      video.addEventListener('timeupdate', onProbeChange);
+      video.addEventListener('seeked', finish);
+      video.addEventListener('error', finish);
+      try {
+        video.currentTime = 1e6;
+      } catch {
+        finish();
+      }
+    });
   }
+  await seekVideo(video, 0);
+  await waitForDecodedFrame(video, 2500);
+  return { ok: true };
+}
 
-  if (state.videoUrl) URL.revokeObjectURL(state.videoUrl);
+async function applyLoadedVideo(candidateVideo, nextUrl, fileOrBlob, name, meta = {}, sourceType = 'local_file', pixelStatus = null) {
+  const prevVideo = activeVideo;
+  const prevUrl = state.videoUrl;
+
+  activeVideo = candidateVideo;
   state.videoFile = fileOrBlob;
+  state.videoSourceType = sourceType;
   state.videoId = `vid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   state.videoName = name || 'video.mp4';
   state.isDemoVideo = Boolean(meta.isDemo);
   state.videoUrl = nextUrl;
+  state.pixelAccessStatus = pixelStatus;
   state.rotationDeg = 0;
   state.plateCandidates = [];
   state.calPoints = [];
@@ -958,49 +1103,10 @@ async function loadVideoSource(fileOrBlob, name, meta = {}) {
   state.currentFrameIdx = 0;
   invalidateAnalysisResults();
 
-  hiddenVideo.src = state.videoUrl;
-  await new Promise((resolve) => {
-    hiddenVideo.onloadedmetadata = resolve;
-    hiddenVideo.onerror = resolve;
-  });
-
-  // Some MediaRecorder WebM streams report Infinity duration in Chromium until seeking past EOF.
-  if (
-    (!Number.isFinite(hiddenVideo.duration) || hiddenVideo.duration <= 0) &&
-    !(Number.isFinite(meta.durationSec) && meta.durationSec > 0)
-  ) {
-    await new Promise((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        hiddenVideo.removeEventListener('durationchange', onProbeChange);
-        hiddenVideo.removeEventListener('timeupdate', onProbeChange);
-        hiddenVideo.removeEventListener('seeked', finish);
-        hiddenVideo.removeEventListener('error', finish);
-        resolve();
-      };
-      const onProbeChange = () => {
-        if (Number.isFinite(hiddenVideo.duration) && hiddenVideo.duration > 0) finish();
-      };
-      const timer = setTimeout(finish, 1500);
-      hiddenVideo.addEventListener('durationchange', onProbeChange);
-      hiddenVideo.addEventListener('timeupdate', onProbeChange);
-      hiddenVideo.addEventListener('seeked', finish);
-      hiddenVideo.addEventListener('error', finish);
-      try {
-        hiddenVideo.currentTime = 1e6;
-      } catch {
-        finish();
-      }
-    });
-  }
-
-  state.videoW = hiddenVideo.videoWidth || meta.width || 640;
-  state.videoH = hiddenVideo.videoHeight || meta.height || 480;
-  state.duration = Number.isFinite(hiddenVideo.duration) && hiddenVideo.duration > 0
-    ? hiddenVideo.duration
+  state.videoW = activeVideo.videoWidth || meta.width || 640;
+  state.videoH = activeVideo.videoHeight || meta.height || 480;
+  state.duration = Number.isFinite(activeVideo.duration) && activeVideo.duration > 0
+    ? activeVideo.duration
     : (Number.isFinite(meta.durationSec) && meta.durationSec > 0 ? meta.durationSec : 0);
   state.fps = meta.fps || 24;
   state.trimStart = 0;
@@ -1013,14 +1119,159 @@ async function loadVideoSource(fileOrBlob, name, meta = {}) {
   state.analysisWidth = Math.round(rot.width * scale);
   state.analysisHeight = Math.round(rot.height * scale);
 
-  await seekVideo(hiddenVideo, 0);
+  // Recreate clean display canvases for the new video (never clearRect a tainted canvas)
+  recreateVideoDisplayCanvases(state.analysisWidth, state.analysisHeight);
+
+  if (prevVideo && prevVideo !== activeVideo) releaseVideoElement(prevVideo);
+  if (prevUrl && prevUrl !== nextUrl) safeRevokeObjectUrl(prevUrl);
+
   document.getElementById('stageEmpty').style.display = 'none';
+  if (pixelStatus && !pixelStatus.ok) {
+    renderErrorBanner(pixelStatus);
+  } else {
+    renderErrorBanner(null);
+  }
   updateTimeReadout();
   updateQuickKPIs();
   updateTimelineMarkers();
   updateStatusBadges();
   drawCurrentFrame();
-  showToast(meta.isDemo ? '테스트용 가상 데모 영상이 준비되었습니다.' : `영상 로드 완료: ${state.videoName}`);
+}
+
+async function loadVideoSource(fileOrBlob, name, meta = {}) {
+  if (state.analyzing || state.exporting) {
+    showToast('진행 중인 작업이 끝난 뒤 영상을 변경하세요 (중지 버튼 사용 가능).');
+    return false;
+  }
+  pauseVideo();
+  let workingBlob = fileOrBlob;
+  let sourceType = fileOrBlob instanceof File ? 'local_file' : 'local_blob';
+  let nextUrl = URL.createObjectURL(workingBlob);
+  let candidateVideo = prepareVideoElement({ isRemoteUrl: false, src: nextUrl });
+
+  let probeRes = await probeVideoMetadataAndDuration(candidateVideo, meta);
+  if (!probeRes.ok) {
+    releaseVideoElement(candidateVideo);
+    safeRevokeObjectUrl(nextUrl);
+    showToast('영상을 열 수 없습니다. 손상되었거나 지원하지 않는 형식입니다.');
+    return false;
+  }
+
+  // Isolated preflight pixel readback test
+  let access = validatePixelAccess(candidateVideo, { rotationDeg: 0 });
+  let recoveryAttempted = false;
+  let pixelStatus = access.ok
+    ? { ok: true, code: null, recoverable: false, retryAllowed: true, recoveryAttempted: false }
+    : classifyPixelAccessError(
+        access.isSecurityError ? { name: access.reason, message: access.message } : access.reason,
+        { sourceType, recoveryAttempted }
+      );
+
+  // Automatic ONE-TIME local in-memory Blob recovery if browser/Android picker URI triggered SecurityError
+  if (!access.ok && access.isSecurityError && pixelStatus.code === 'CANVAS_TAINTED_LOCAL' && fileOrBlob instanceof Blob) {
+    recoveryAttempted = true;
+    const mat = await materializeSafeLocalBlob(fileOrBlob);
+    if (mat.ok) {
+      const recUrl = URL.createObjectURL(mat.blob);
+      const recVideo = prepareVideoElement({ isRemoteUrl: false, src: recUrl });
+      const recProbe = await probeVideoMetadataAndDuration(recVideo, meta);
+      if (recProbe.ok) {
+        const recAccess = validatePixelAccess(recVideo, { rotationDeg: 0 });
+        if (recAccess.ok) {
+          releaseVideoElement(candidateVideo);
+          safeRevokeObjectUrl(nextUrl);
+          candidateVideo = recVideo;
+          nextUrl = recUrl;
+          workingBlob = mat.blob;
+          sourceType = 'local_blob';
+          access = recAccess;
+          pixelStatus = { ok: true, code: null, recoverable: false, retryAllowed: true, recoveryAttempted: true };
+        } else {
+          releaseVideoElement(recVideo);
+          safeRevokeObjectUrl(recUrl);
+          pixelStatus = {
+            ...classifyPixelAccessError(
+              recAccess.isSecurityError ? { name: recAccess.reason, message: recAccess.message } : recAccess.reason,
+              { sourceType, recoveryAttempted: true }
+            ),
+            recoveryAttempted: true,
+          };
+        }
+      } else {
+        releaseVideoElement(recVideo);
+        safeRevokeObjectUrl(recUrl);
+        pixelStatus = { ...pixelStatus, recoverable: false, recoveryAttempted: true };
+      }
+    } else {
+      pixelStatus = { ...pixelStatus, recoverable: false, recoveryAttempted: true };
+    }
+  }
+
+  await applyLoadedVideo(candidateVideo, nextUrl, workingBlob, name, meta, sourceType, pixelStatus);
+  if (!pixelStatus.ok) {
+    showToast(`${pixelStatus.titleKo}: ${pixelStatus.hintKo}`, 4200);
+  } else {
+    showToast(meta.isDemo ? '테스트용 가상 데모 영상이 준비되었습니다.' : `영상 로드 완료: ${state.videoName}`);
+  }
+  return true;
+}
+
+/**
+ * Loads an HTTP(S) video URL safely:
+ * - Probes CORS headers first without credentials or proxy.
+ * - Strictly sets crossOrigin = 'anonymous' BEFORE src assignment.
+ * - If server blocks CORS, allows playback preview while clearly blocking pixel analysis with Korean guidance.
+ */
+async function loadVideoFromUrl(url, name = '') {
+  if (state.analyzing || state.exporting) {
+    showToast('진행 중인 작업이 끝난 뒤 영상을 변경하세요.');
+    return false;
+  }
+  pauseVideo();
+  const cors = await checkRemoteVideoCORS(url);
+  const label = name || (() => {
+    try { return new URL(url, window.location.href).pathname.split('/').pop() || 'remote_video.mp4'; } catch { return 'remote_video.mp4'; }
+  })();
+
+  if (cors.ok) {
+    const candidateVideo = prepareVideoElement({ isRemoteUrl: !cors.sameOrigin, src: url });
+    const probeRes = await probeVideoMetadataAndDuration(candidateVideo);
+    if (!probeRes.ok) {
+      releaseVideoElement(candidateVideo);
+      showToast('외부 영상을 열 수 없습니다. 주소 또는 코덱을 확인하세요.');
+      return false;
+    }
+    const access = validatePixelAccess(candidateVideo, { rotationDeg: 0 });
+    const pixelStatus = access.ok
+      ? { ok: true, code: null, recoverable: false, retryAllowed: true, recoveryAttempted: false }
+      : classifyPixelAccessError(
+          access.isSecurityError ? { name: access.reason, message: access.message } : access.reason,
+          { sourceType: cors.sameOrigin ? 'local_file' : 'remote_url', recoveryAttempted: true }
+        );
+    await applyLoadedVideo(candidateVideo, url, null, label, {}, cors.sameOrigin ? 'local_file' : 'remote_url', pixelStatus);
+    if (!pixelStatus.ok) showToast(`${pixelStatus.titleKo}: ${pixelStatus.hintKo}`, 4200);
+    else showToast(`영상 로드 완료: ${state.videoName}`);
+    return true;
+  }
+
+  // Fallback playback-only without crossOrigin so user sees video, while analysis stays safely blocked
+  const playOnlyVideo = prepareVideoElement({ isRemoteUrl: false, src: url });
+  const probeRes = await probeVideoMetadataAndDuration(playOnlyVideo);
+  const taintErr = new DOMException(cors.message || 'The canvas has been tainted by cross-origin data.', 'SecurityError');
+  const pixelStatus = classifyPixelAccessError(taintErr, { sourceType: 'remote_url', recoveryAttempted: true });
+  if (!probeRes.ok) {
+    releaseVideoElement(playOnlyVideo);
+    renderErrorBanner(pixelStatus);
+    showToast(`${pixelStatus.titleKo}: ${pixelStatus.hintKo}`, 4500);
+    return false;
+  }
+  await applyLoadedVideo(playOnlyVideo, url, null, label, {}, 'remote_url', pixelStatus);
+  showToast(`${pixelStatus.titleKo}: ${pixelStatus.hintKo}`, 4500);
+  return true;
+}
+
+if (typeof window !== 'undefined') {
+  window.__barpathLoadVideoUrl = loadVideoFromUrl;
 }
 
 async function runAnalysis() {
@@ -1037,7 +1288,26 @@ async function runAnalysis() {
     setToolMode('target');
     return;
   }
+
+  // Do NOT loop or retry unrecoverable SecurityError / CORS blocks
+  if (state.pixelAccessStatus && !state.pixelAccessStatus.ok && !state.pixelAccessStatus.recoverable) {
+    state.lastAnalyzeError = state.pixelAccessStatus.titleKo;
+    renderErrorBanner(state.pixelAccessStatus);
+    const progWrap0 = document.getElementById('progressWrap');
+    const progMsg0 = document.getElementById('progressMsg');
+    const progPct0 = document.getElementById('progressPct');
+    const progFill0 = document.getElementById('progressFill');
+    if (progWrap0) progWrap0.style.display = 'block';
+    if (progFill0) progFill0.style.width = '0%';
+    if (progPct0) progPct0.textContent = '0%';
+    if (progMsg0) progMsg0.textContent = `분석 차단 — ${state.pixelAccessStatus.titleKo}`;
+    showToast(`${state.pixelAccessStatus.titleKo}: ${state.pixelAccessStatus.hintKo}`, 4200);
+    updateStatusBadges();
+    return;
+  }
+
   pauseVideo();
+  renderErrorBanner(null);
   const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const videoIdAtStart = state.videoId;
   const isPreview = state.analysisMode === 'preview';
@@ -1057,6 +1327,9 @@ async function runAnalysis() {
   const lblPose = document.getElementById('lblPoseStatus');
 
   progWrap.style.display = 'block';
+  progFill.style.width = '0%';
+  progPct.textContent = '0%';
+  progMsg.textContent = '영상 픽셀 접근 검사 중…';
   btnAnalyze.disabled = true;
   btnAnalyze.textContent = isPreview ? '빠른 분석 중…' : '정밀 분석 중…';
   if (btnReanalyze) btnReanalyze.disabled = true;
@@ -1071,9 +1344,9 @@ async function runAnalysis() {
 
   const exCfg = getExerciseProfile(state.exerciseId);
   const plateRadiusPx = state.calibration?.diameterPx ? state.calibration.diameterPx / 2 : null;
-  let res;
-  try {
-    res = await analyzeVideoFrames(hiddenVideo, {
+
+  const execAnalyze = (vid, recoveryAttempted) =>
+    analyzeVideoFrames(vid, {
       targetPoint: state.targetPoint,
       rotationDeg: state.rotationDeg,
       trimStart: state.trimStart,
@@ -1090,6 +1363,8 @@ async function runAnalysis() {
       sideMode: state.sideMode,
       preferUpper: exCfg.bodyRegion === 'upper',
       plateRadiusPx,
+      sourceType: state.videoSourceType,
+      recoveryAttempted,
       signal: state.analyzeSignal,
       onProgress: ({ pct, message }) => {
         if (state.activeJobId !== jobId) return;
@@ -1100,13 +1375,68 @@ async function runAnalysis() {
         updateStatusBadges();
       },
     });
+
+  let res;
+  try {
+    res = await execAnalyze(activeVideo, Boolean(state.pixelAccessStatus?.recoveryAttempted));
+
+    // Single automatic recovery pass if a local blob hit SecurityError mid-analysis
+    if (
+      res?.error === 'CANVAS_TAINTED_LOCAL' &&
+      res.recoverable &&
+      state.videoFile instanceof Blob &&
+      !state.pixelAccessStatus?.recoveryAttempted &&
+      !state.analyzeSignal.cancelled
+    ) {
+      progMsg.textContent = '로컬 메모리 Blob으로 안전 복구 시도 중…';
+      const mat = await materializeSafeLocalBlob(state.videoFile);
+      if (mat.ok) {
+        const recUrl = URL.createObjectURL(mat.blob);
+        const recVideo = prepareVideoElement({ isRemoteUrl: false, src: recUrl });
+        const recProbe = await probeVideoMetadataAndDuration(recVideo, { durationSec: state.duration });
+        if (recProbe.ok) {
+          const recRes = await execAnalyze(recVideo, true);
+          if (!recRes.error) {
+            const oldVideo = activeVideo;
+            const oldUrl = state.videoUrl;
+            activeVideo = recVideo;
+            state.videoUrl = recUrl;
+            state.videoFile = mat.blob;
+            state.videoSourceType = 'local_blob';
+            state.pixelAccessStatus = { ok: true, code: null, recoverable: false, retryAllowed: true, recoveryAttempted: true };
+            recreateVideoDisplayCanvases(state.analysisWidth, state.analysisHeight);
+            releaseVideoElement(oldVideo);
+            safeRevokeObjectUrl(oldUrl);
+            res = recRes;
+          } else {
+            releaseVideoElement(recVideo);
+            safeRevokeObjectUrl(recUrl);
+            res = recRes;
+          }
+        } else {
+          releaseVideoElement(recVideo);
+          safeRevokeObjectUrl(recUrl);
+        }
+      }
+    }
   } catch (err) {
-    res = { cancelled: false, error: 'runtime_error', errorMessage: err?.message || '분석 중 오류가 발생했습니다.' };
+    const classified = classifyPixelAccessError(err, { sourceType: state.videoSourceType, recoveryAttempted: true });
+    res = {
+      cancelled: false,
+      error: classified.code,
+      errorTitle: classified.titleKo,
+      errorMessage: classified.messageKo,
+      errorHint: classified.hintKo,
+      rawError: err?.message || String(err),
+      recoverable: false,
+      retryAllowed: classified.retryAllowed,
+    };
   } finally {
     if (state.activeJobId === jobId) {
       state.analyzing = false;
       state.activeJobId = null;
     }
+    flushPendingRevokeUrls();
     btnAnalyze.disabled = false;
     btnAnalyze.textContent = '자동 분석 시작';
     btnStop.style.display = 'none';
@@ -1127,12 +1457,36 @@ async function runAnalysis() {
   }
 
   if (res.error) {
-    state.lastAnalyzeError = res.errorMessage || res.error;
-    progMsg.textContent = '분석 실패';
-    showToast(res.errorMessage || '분석을 시작할 수 없습니다.');
+    state.lastAnalyzeError = res.errorTitle || res.errorMessage || res.error;
+    if (['CANVAS_TAINTED_LOCAL', 'CORS_TAINTED_REMOTE', 'FILE_PROTOCOL_ORIGIN'].includes(res.error)) {
+      state.pixelAccessStatus = {
+        ok: false,
+        code: res.error,
+        titleKo: res.errorTitle || 'Canvas 픽셀 접근 차단',
+        messageKo: res.errorMessage,
+        hintKo: res.errorHint || '',
+        rawMessage: res.rawError || '',
+        recoverable: false,
+        retryAllowed: false,
+        recoveryAttempted: true,
+      };
+      renderErrorBanner(state.pixelAccessStatus);
+    } else {
+      renderErrorBanner({
+        titleKo: res.errorTitle || '영상 분석 실패',
+        messageKo: res.errorMessage || '분석을 시작할 수 없습니다.',
+        hintKo: res.errorHint || '',
+        rawMessage: res.rawError || '',
+      });
+    }
+    progMsg.textContent = `분석 실패 — ${res.errorTitle || res.error}`;
+    showToast(res.errorMessage || '분석을 시작할 수 없습니다.', 4200);
     updateStatusBadges();
     return;
   }
+
+  state.pixelAccessStatus = { ok: true, code: null, recoverable: false, retryAllowed: true, recoveryAttempted: Boolean(state.pixelAccessStatus?.recoveryAttempted) };
+  renderErrorBanner(null);
 
   if (res.initFailed) {
     state.lastAnalyzeError = '초기 추적 실패';
@@ -1161,7 +1515,7 @@ async function runAnalysis() {
 
   recomputeAnalysis();
   if (btnReanalyze) btnReanalyze.disabled = false;
-  await seekVideo(hiddenVideo, state.analysis.frames[0]?.time ?? 0);
+  await seekVideo(activeVideo, state.analysis.frames[0]?.time ?? 0);
   state.currentFrameIdx = 0;
   updateTimeReadout(state.analysis.frames[0]?.time ?? 0);
   drawCurrentFrame();
@@ -1291,7 +1645,7 @@ function getCanvasPointerPos(ev) {
     v: y / ch,
     coordSpace: 'analysis',
     videoId: state.videoId,
-    timeSec: Number.isFinite(hiddenVideo.currentTime) ? hiddenVideo.currentTime : 0,
+    timeSec: Number.isFinite(activeVideo.currentTime) ? activeVideo.currentTime : 0,
   };
 }
 
@@ -1349,9 +1703,17 @@ function bindCanvasPointerEvents() {
     } else if (state.toolMode === 'cal_semi') {
       const w = state.analysisWidth;
       const h = state.analysisHeight;
-      drawVideoFrameRotated(sourceBufCtx, hiddenVideo, w, h, state.rotationDeg);
-      const img = sourceBufCtx.getImageData(0, 0, w, h);
-      const gray = extractGrayscale(img.data, w, h);
+      const ex = extractFrameGrayscaleSafe(activeVideo, w, h, state.rotationDeg, {
+        sourceType: state.videoSourceType,
+        recoveryAttempted: Boolean(state.pixelAccessStatus?.recoveryAttempted),
+      });
+      if (!ex.ok) {
+        renderErrorBanner(ex.error);
+        showToast(`${ex.error.titleKo}: ${ex.error.hintKo}`, 4200);
+        drawCurrentFrame();
+        return;
+      }
+      const gray = ex.gray;
       const est = estimatePlateRadiusAtPoint(gray, w, h, p.x, p.y);
       const refMm = Number(document.getElementById('inpRefMm').value) || 450;
       if (est && est.diameterPx >= 8) {
@@ -1698,6 +2060,7 @@ function bindUIEvents() {
   const handleFile = (ev) => {
     const file = ev.target.files?.[0];
     if (file) loadVideoSource(file, file.name);
+    ev.target.value = '';
   };
   document.getElementById('inpVideoFile').addEventListener('change', handleFile);
   document.getElementById('inpVideoFileEmpty').addEventListener('change', handleFile);
@@ -1824,8 +2187,8 @@ function bindUIEvents() {
       pauseVideo();
     } else {
       state.playStopFrame = null;
-      hiddenVideo.playbackRate = state.playbackRate;
-      await hiddenVideo.play().catch(() => {});
+      activeVideo.playbackRate = state.playbackRate;
+      await activeVideo.play().catch(() => {});
       state.isPlaying = true;
       document.getElementById('btnPlayPause').textContent = '⏸ 일시정지';
       startPlaybackLoop();
@@ -1836,8 +2199,8 @@ function bindUIEvents() {
     if (state.analysis?.frames?.length) {
       await jumpToFrame(state.currentFrameIdx - 1);
     } else {
-      const nextT = Math.max(0, hiddenVideo.currentTime - 1 / state.fps);
-      await seekVideo(hiddenVideo, nextT);
+      const nextT = Math.max(0, activeVideo.currentTime - 1 / state.fps);
+      await seekVideo(activeVideo, nextT);
       updateTimeReadout(nextT);
       drawCurrentFrame();
     }
@@ -1847,8 +2210,8 @@ function bindUIEvents() {
     if (state.analysis?.frames?.length) {
       await jumpToFrame(state.currentFrameIdx + 1);
     } else {
-      const nextT = Math.min(state.duration, hiddenVideo.currentTime + 1 / state.fps);
-      await seekVideo(hiddenVideo, nextT);
+      const nextT = Math.min(state.duration, activeVideo.currentTime + 1 / state.fps);
+      await seekVideo(activeVideo, nextT);
       updateTimeReadout(nextT);
       drawCurrentFrame();
     }
@@ -1856,7 +2219,7 @@ function bindUIEvents() {
   document.getElementById('timelineScrubber').addEventListener('input', async (e) => {
     pauseVideo();
     const t = Number(e.target.value);
-    await seekVideo(hiddenVideo, t);
+    await seekVideo(activeVideo, t);
     syncFrameIndexFromTime(t);
     updateTimeReadout(t);
     updateStatusBadges();
@@ -1865,7 +2228,7 @@ function bindUIEvents() {
   document.querySelectorAll('[data-rate]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.playbackRate = Number(btn.dataset.rate);
-      hiddenVideo.playbackRate = state.playbackRate;
+      activeVideo.playbackRate = state.playbackRate;
       document.querySelectorAll('[data-rate]').forEach((b) => b.classList.toggle('active', b === btn));
     });
   });
@@ -1998,9 +2361,16 @@ function bindUIEvents() {
     if (!state.videoUrl) return showToast('먼저 영상을 불러오세요.');
     const w = state.analysisWidth;
     const h = state.analysisHeight;
-    drawVideoFrameRotated(sourceBufCtx, hiddenVideo, w, h, state.rotationDeg);
-    const img = sourceBufCtx.getImageData(0, 0, w, h);
-    const gray = extractGrayscale(img.data, w, h);
+    const ex = extractFrameGrayscaleSafe(activeVideo, w, h, state.rotationDeg, {
+      sourceType: state.videoSourceType,
+      recoveryAttempted: Boolean(state.pixelAccessStatus?.recoveryAttempted),
+    });
+    if (!ex.ok) {
+      renderErrorBanner(ex.error);
+      showToast(`${ex.error.titleKo}: ${ex.error.hintKo}`, 4200);
+      return;
+    }
+    const gray = ex.gray;
     const cands = detectPlateCandidates(gray, w, h, 3);
     state.plateCandidates = cands;
     if (cands.length > 0) {
@@ -2012,7 +2382,7 @@ function bindUIEvents() {
         v: top.y / h,
         coordSpace: 'analysis',
         videoId: state.videoId,
-        timeSec: Number.isFinite(hiddenVideo.currentTime) ? hiddenVideo.currentTime : 0,
+        timeSec: Number.isFinite(activeVideo.currentTime) ? activeVideo.currentTime : 0,
       };
       if (shouldCalibrate && top.radius >= 8) {
         const refMm = Number(document.getElementById('inpRefMm').value) || 450;
@@ -2058,12 +2428,12 @@ function bindUIEvents() {
     state.trimEnd = e.target.value === '' ? null : Number(e.target.value);
   });
   document.getElementById('btnUseCurrTrimStart').addEventListener('click', () => {
-    state.trimStart = Number(hiddenVideo.currentTime.toFixed(2));
+    state.trimStart = Number(activeVideo.currentTime.toFixed(2));
     document.getElementById('inpTrimStart').value = String(state.trimStart);
     showToast(`분석 시작점: ${state.trimStart}s`);
   });
   document.getElementById('btnUseCurrTrimEnd').addEventListener('click', () => {
-    state.trimEnd = Number(hiddenVideo.currentTime.toFixed(2));
+    state.trimEnd = Number(activeVideo.currentTime.toFixed(2));
     document.getElementById('inpTrimEnd').value = String(state.trimEnd);
     showToast(`분석 종료점: ${state.trimEnd}s`);
   });
@@ -2148,7 +2518,7 @@ function bindUIEvents() {
     showToast(mode === 'locked' ? '바벨고정 무음영상 인코딩 중…' : '무음 분석영상 인코딩 중…', 5000);
     try {
       const res = await exportRenderedVideo(
-        hiddenVideo,
+        activeVideo,
         state.analysis,
         (ctx, src, w, h, idx, lastAnchor, locked) =>
           renderOverlayFrame(ctx, src, w, h, idx, state, {
@@ -2165,6 +2535,7 @@ function bindUIEvents() {
       showToast(`영상 저장 실패: ${err?.message || '인코딩 오류'}`);
     } finally {
       state.exporting = false;
+      flushPendingRevokeUrls();
     }
   };
   document.getElementById('btnExpVideo').addEventListener('click', () => runVideoExport('analyzed'));
@@ -2174,8 +2545,19 @@ function bindUIEvents() {
       showToast('저장할 영상 프레임이 없습니다.');
       return;
     }
-    const ok = await exportCanvasPNG(displayCanvas, state.exerciseId);
-    showToast(ok ? 'PNG 스냅샷을 저장했습니다.' : 'PNG 저장에 실패했습니다.');
+    try {
+      const snap = document.createElement('canvas');
+      snap.width = displayCanvas.width;
+      snap.height = displayCanvas.height;
+      const sCtx = snap.getContext('2d');
+      if (videoDisplayCanvas) sCtx.drawImage(videoDisplayCanvas, 0, 0, snap.width, snap.height);
+      sCtx.drawImage(displayCanvas, 0, 0, snap.width, snap.height);
+      const ok = await exportCanvasPNG(snap, state.exerciseId);
+      showToast(ok ? 'PNG 스냅샷을 저장했습니다.' : 'PNG 저장에 실패했습니다.');
+    } catch (err) {
+      const info = classifyPixelAccessError(err, { sourceType: state.videoSourceType, recoveryAttempted: true });
+      showToast(`${info.titleKo}: PNG 저장이 차단되었습니다.`);
+    }
   });
   document.getElementById('btnExpFrameCSV').addEventListener('click', () => {
     if (!needAnalysis()) return;

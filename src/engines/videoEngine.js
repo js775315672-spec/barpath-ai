@@ -34,9 +34,190 @@ export function drawVideoFrameRotated(ctx, video, width, height, rotationDeg = 0
 }
 
 /**
+ * Creates a fresh isolated offscreen analysis canvas (never shared with display/overlay layers).
+ */
+export function createAnalysisCanvas(width, height) {
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(Number.isFinite(width) ? width : 1));
+  canvas.height = Math.max(1, Math.round(Number.isFinite(height) ? height : 1));
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  return { canvas, ctx };
+}
+
+/**
+ * Returns true if the error is a browser Canvas SecurityError / cross-origin taint block.
+ */
+export function isCanvasTaintError(error) {
+  if (!error) return false;
+  if (error.name === 'SecurityError') return true;
+  const msg = String(error.message || error);
+  return /tainted|cross-origin|insecure/i.test(msg);
+}
+
+/**
+ * Classifies video pixel readback errors into structured Korean diagnostics without hiding raw cause.
+ */
+export function classifyPixelAccessError(error, context = {}) {
+  const sourceType = context.sourceType || 'unknown';
+  const pageProtocol = context.pageProtocol !== undefined
+    ? context.pageProtocol
+    : (typeof window !== 'undefined' ? (window.location?.protocol || '') : '');
+  const pageOrigin = context.pageOrigin !== undefined
+    ? context.pageOrigin
+    : (typeof window !== 'undefined' ? (window.origin || '') : '');
+  const recoveryAttempted = Boolean(context.recoveryAttempted);
+  const rawMessage = typeof error === 'string' ? error : (error?.message || String(error || ''));
+
+  if (error === 'FRAME_NOT_READY' || error?.reason === 'FRAME_NOT_READY') {
+    return {
+      code: 'FRAME_NOT_READY',
+      recoverable: true,
+      retryAllowed: true,
+      titleKo: '영상 프레임 디코딩 대기 중',
+      messageKo: '현재 영상 프레임 디코딩이 아직 완료되지 않았습니다.',
+      hintKo: '잠시 기다린 뒤 다시 분석을 시도하거나 재생 슬라이더를 이동해 프레임을 불러오세요.',
+      rawMessage: rawMessage || 'FRAME_NOT_READY',
+    };
+  }
+
+  if (pageProtocol === 'file:' || pageOrigin === 'null') {
+    return {
+      code: 'FILE_PROTOCOL_ORIGIN',
+      recoverable: false,
+      retryAllowed: false,
+      titleKo: '로컬 파일 보안 제한 (file://)',
+      messageKo: 'file:// 경로로 직접 연 페이지에서는 브라우저 보안 정책 때문에 영상 픽셀을 읽을 수 없습니다.',
+      hintKo: 'HTTPS 웹 주소(GitHub Pages) 또는 로컬 HTTP 서버를 통해 앱을 연 뒤 다시 시도하세요.',
+      rawMessage,
+    };
+  }
+
+  if (isCanvasTaintError(error) && sourceType === 'remote_url') {
+    return {
+      code: 'CORS_TAINTED_REMOTE',
+      recoverable: false,
+      retryAllowed: false,
+      titleKo: '외부 영상 CORS 접근 차단',
+      messageKo: '외부 URL 영상 서버가 CORS(Access-Control-Allow-Origin) 픽셀 접근을 허용하지 않아 분석이 차단되었습니다.',
+      hintKo: '외부 링크 대신 기기 갤러리에 저장된 로컬 MP4 영상을 직접 선택해 주세요.',
+      rawMessage,
+    };
+  }
+
+  if (isCanvasTaintError(error)) {
+    return {
+      code: 'CANVAS_TAINTED_LOCAL',
+      recoverable: !recoveryAttempted,
+      retryAllowed: false,
+      titleKo: 'Canvas 픽셀 접근 보안 차단',
+      messageKo: '브라우저·코덱 보안 제한으로 Canvas에서 영상 픽셀을 읽을 수 없습니다 (SecurityError).',
+      hintKo: recoveryAttempted
+        ? '메모리 복구 재시도 후에도 차단되었습니다. Chrome 브라우저에서 표준 MP4(H.264) 파일로 다시 선택해 주세요.'
+        : '앱이 메모리 Blob으로 안전 복구를 시도합니다. 계속 실패하면 표준 MP4(H.264) 파일로 다시 선택해 주세요.',
+      rawMessage,
+    };
+  }
+
+  return {
+    code: 'RUNTIME_READ_ERROR',
+    recoverable: false,
+    retryAllowed: true,
+    titleKo: '영상 프레임 읽기 오류',
+    messageKo: rawMessage ? `영상 픽셀 읽기 오류: ${rawMessage}` : '영상 프레임을 읽는 중 알 수 없는 오류가 발생했습니다.',
+    hintKo: '영상을 다시 불러오거나 다른 형식(MP4 H.264)으로 변환 후 시도해 주세요.',
+    rawMessage,
+  };
+}
+
+/**
+ * Creates a clean HTMLVideoElement configured BEFORE src assignment.
+ * - Remote HTTP(S) URLs strictly set crossOrigin = 'anonymous' BEFORE src.
+ * - Local File/Blob URLs leave crossOrigin unset so blob: never hits CORS negotiation quirks.
+ */
+export function prepareVideoElement(options = {}) {
+  const { isRemoteUrl = false, src = null, preload = 'auto' } = options;
+  const video = document.createElement('video');
+  video.preload = preload;
+  video.playsInline = true;
+  video.muted = true;
+  video.setAttribute?.('playsinline', '');
+  video.setAttribute?.('webkit-playsinline', '');
+  if (isRemoteUrl) {
+    video.crossOrigin = 'anonymous';
+  }
+  if (src) {
+    video.src = src;
+  }
+  return video;
+}
+
+/**
+ * Detaches media source and releases mobile hardware decoders (MediaCodec).
+ */
+export function releaseVideoElement(video) {
+  if (!video) return;
+  try {
+    video.pause?.();
+  } catch {
+    // ignore
+  }
+  video.onloadedmetadata = null;
+  video.onerror = null;
+  video.onseeked = null;
+  try {
+    if (typeof video.removeAttribute === 'function') {
+      video.removeAttribute('src');
+    } else {
+      video.src = '';
+    }
+    video.load?.();
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Waits until the video element has decoded current frame data (readyState >= 2 && videoWidth > 0).
+ * Node unit-test mocks without readyState/videoWidth resolve immediately.
+ */
+export function waitForDecodedFrame(video, timeoutMs = 2500) {
+  if (!video) return Promise.resolve({ ok: false, readyState: 0 });
+  const hasReady = () => (video.readyState === undefined || video.readyState >= 2)
+    && (video.videoWidth === undefined || (video.videoWidth > 0 && video.videoHeight > 0));
+  if (hasReady()) {
+    return Promise.resolve({ ok: true, readyState: video.readyState ?? 4 });
+  }
+  if (typeof video.addEventListener !== 'function') {
+    return Promise.resolve({ ok: false, readyState: video.readyState ?? 0 });
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.removeEventListener('loadeddata', onCheck);
+      video.removeEventListener('canplay', onCheck);
+      video.removeEventListener('seeked', onCheck);
+      video.removeEventListener('error', onErr);
+      resolve({ ok: ok && hasReady(), readyState: video.readyState ?? 0 });
+    };
+    const onCheck = () => {
+      if (hasReady()) finish(true);
+    };
+    const onErr = () => finish(false);
+    const timer = setTimeout(() => finish(hasReady()), timeoutMs);
+    video.addEventListener('loadeddata', onCheck);
+    video.addEventListener('canplay', onCheck);
+    video.addEventListener('seeked', onCheck);
+    video.addEventListener('error', onErr);
+  });
+}
+
+/**
  * Seeks HTMLVideoElement safely and waits for frame decode.
  */
-export function seekVideo(video, targetTimeSec, timeoutMs = 2000) {
+export function seekVideo(video, targetTimeSec, timeoutMs = 2500) {
   return new Promise((resolve) => {
     const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTimeSec;
     const clamped = Math.max(0, Math.min(dur, targetTimeSec));
@@ -45,19 +226,175 @@ export function seekVideo(video, targetTimeSec, timeoutMs = 2000) {
       return;
     }
     let done = false;
-    const finish = (timedOut) => {
+    const finish = async (timedOut) => {
       if (done) return;
       done = true;
       video.removeEventListener?.('seeked', onSeeked);
       clearTimeout(timer);
+      if (video.readyState !== undefined && video.readyState < 2) {
+        await waitForDecodedFrame(video, 500);
+      }
       const actualTime = Number.isFinite(video.currentTime) ? video.currentTime : clamped;
       resolve({ ok: !timedOut, timedOut, actualTime });
     };
-    const onSeeked = () => finish(false);
-    const timer = setTimeout(() => finish(true), timeoutMs);
+    const onSeeked = () => { finish(false); };
+    const timer = setTimeout(() => { finish(true); }, timeoutMs);
     video.addEventListener?.('seeked', onSeeked, { once: true });
     video.currentTime = clamped;
   });
+}
+
+/**
+ * Preflight pixel readback test on a brand-new isolated 2x2 canvas.
+ * Never touches display or overlay canvases.
+ */
+export function validatePixelAccess(video, options = {}) {
+  if (!video) {
+    return { ok: false, reason: 'FRAME_NOT_READY', message: '비디오 요소가 없습니다.', isSecurityError: false };
+  }
+  const readyOk = (video.readyState === undefined || video.readyState >= 2)
+    && (video.videoWidth === undefined || (video.videoWidth > 0 && video.videoHeight > 0));
+  if (!readyOk) {
+    return {
+      ok: false,
+      reason: 'FRAME_NOT_READY',
+      message: '영상 프레임 디코딩이 완료되지 않았습니다.',
+      isSecurityError: false,
+    };
+  }
+  const makeCanvas = options.createCanvas || createAnalysisCanvas;
+  try {
+    const { ctx } = makeCanvas(2, 2);
+    if (!ctx) {
+      return { ok: false, reason: 'NO_CONTEXT', message: '2D Canvas 컨텍스트를 생성할 수 없습니다.', isSecurityError: false };
+    }
+    drawVideoFrameRotated(ctx, video, 2, 2, options.rotationDeg || 0);
+    ctx.getImageData(0, 0, 1, 1);
+    return { ok: true, reason: null, message: null, isSecurityError: false };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err?.name || 'Error',
+      message: err?.message || String(err),
+      isSecurityError: isCanvasTaintError(err),
+    };
+  }
+}
+
+/**
+ * Verifies whether a remote HTTP(S) video URL exposes CORS headers for anonymous pixel readback.
+ * Never uses any proxy or sends user credentials.
+ */
+export async function checkRemoteVideoCORS(url, timeoutMs = 5000) {
+  let parsed;
+  try {
+    const base = typeof window !== 'undefined' ? window.location.href : 'http://localhost/';
+    parsed = new URL(url, base);
+  } catch {
+    return { ok: false, sameOrigin: false, reason: 'INVALID_URL', message: '올바른 영상 URL이 아닙니다.' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, sameOrigin: false, reason: 'UNSUPPORTED_PROTOCOL', message: `지원하지 않는 프로토콜입니다: ${parsed.protocol}` };
+  }
+  const pageOrigin = typeof window !== 'undefined' ? window.location?.origin : null;
+  if (pageOrigin && parsed.origin === pageOrigin) {
+    return { ok: true, sameOrigin: true };
+  }
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    let res = await fetch(parsed.href, {
+      method: 'HEAD',
+      mode: 'cors',
+      credentials: 'omit',
+      signal: ctrl?.signal,
+    });
+    if (res.status === 405) {
+      res = await fetch(parsed.href, {
+        method: 'GET',
+        headers: { Range: 'bytes=0-0' },
+        mode: 'cors',
+        credentials: 'omit',
+        signal: ctrl?.signal,
+      });
+    }
+    if (res.ok || res.status === 206) {
+      return { ok: true, sameOrigin: false };
+    }
+    return {
+      ok: false,
+      sameOrigin: false,
+      reason: 'CORS_BLOCKED',
+      message: `원격 서버 응답 오류 (HTTP ${res.status})`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      sameOrigin: false,
+      reason: 'CORS_BLOCKED',
+      message: err?.message || 'CORS 정책으로 외부 영상 접근이 차단되었습니다.',
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Copies a local File/Blob into a pure in-memory Blob (zero network) to bypass
+ * problematic Android content:// or virtual picker URI backing when supported.
+ */
+export async function materializeSafeLocalBlob(fileOrBlob, maxInMemoryBytes = 250 * 1024 * 1024) {
+  if (!fileOrBlob || typeof fileOrBlob.arrayBuffer !== 'function') {
+    return { ok: false, reason: 'INVALID_BLOB' };
+  }
+  const size = Number(fileOrBlob.size || 0);
+  if (size <= 0) {
+    return { ok: false, reason: 'EMPTY_BLOB' };
+  }
+  if (size > maxInMemoryBytes) {
+    return { ok: false, reason: 'TOO_LARGE_FOR_MEMORY' };
+  }
+  try {
+    const buf = await fileOrBlob.arrayBuffer();
+    const blob = new Blob([buf], { type: fileOrBlob.type || 'video/mp4' });
+    return { ok: true, blob, size: buf.byteLength };
+  } catch (err) {
+    return { ok: false, reason: 'READ_FAILED', message: err?.message || String(err) };
+  }
+}
+
+/**
+ * Extracts grayscale pixels from video onto a fresh isolated analysis canvas.
+ * Never touches display/overlay canvases and returns structured Korean error on SecurityError.
+ */
+export function extractFrameGrayscaleSafe(video, width, height, rotationDeg = 0, options = {}) {
+  const readyOk = video
+    && (video.readyState === undefined || video.readyState >= 2)
+    && (video.videoWidth === undefined || (video.videoWidth > 0 && video.videoHeight > 0));
+  if (!readyOk) {
+    return {
+      ok: false,
+      error: classifyPixelAccessError('FRAME_NOT_READY', options),
+    };
+  }
+  const makeCanvas = options.createCanvas || createAnalysisCanvas;
+  try {
+    const { ctx } = makeCanvas(width, height);
+    if (!ctx) {
+      return {
+        ok: false,
+        error: classifyPixelAccessError(new Error('2D Canvas 컨텍스트를 생성할 수 없습니다.'), options),
+      };
+    }
+    drawVideoFrameRotated(ctx, video, width, height, rotationDeg);
+    const imgData = ctx.getImageData(0, 0, width, height);
+    return { ok: true, gray: extractGrayscale(imgData.data, width, height), imageData: imgData };
+  } catch (err) {
+    return {
+      ok: false,
+      error: classifyPixelAccessError(err, options),
+    };
+  }
 }
 
 /**
@@ -100,6 +437,11 @@ export async function analyzeVideoFrames(video, options) {
     poseEngine = null,
     sideMode = 'auto',
     durationSec = null,
+    sourceType = 'local_blob',
+    pageProtocol,
+    pageOrigin,
+    recoveryAttempted = false,
+    createCanvas = createAnalysisCanvas,
     onProgress = () => {},
     signal = { cancelled: false },
   } = options;
@@ -151,11 +493,6 @@ export async function analyzeVideoFrames(video, options) {
     };
   }
 
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-
   const clampedEnd = Math.min(rawDuration, endSec);
   const dt = 1 / safeFps;
   const timestamps = [];
@@ -177,6 +514,52 @@ export async function analyzeVideoFrames(video, options) {
     };
   }
 
+  // Choose reference frame index closest to targetPoint.timeSec (default 0)
+  const total = timestamps.length;
+  let refIdx = 0;
+  if (targetPoint && Number.isFinite(targetPoint.timeSec)) {
+    let bestDiff = Infinity;
+    for (let i = 0; i < total; i++) {
+      const d = Math.abs(timestamps[i] - targetPoint.timeSec);
+      if (d < bestDiff) {
+        bestDiff = d;
+        refIdx = i;
+      }
+    }
+  }
+
+  // Step 0: Preflight decoded-frame & pixel readback security check BEFORE pose_init or frame loop!
+  await seekVideo(video, timestamps[refIdx]);
+  await waitForDecodedFrame(video, 2500);
+  const preflight = validatePixelAccess(video, { rotationDeg: rot.rotation, createCanvas });
+  if (!preflight.ok) {
+    const classified = classifyPixelAccessError(
+      preflight.isSecurityError ? { name: preflight.reason, message: preflight.message } : preflight.reason,
+      { sourceType, pageProtocol, pageOrigin, recoveryAttempted }
+    );
+    return {
+      cancelled: false,
+      error: classified.code,
+      errorName: preflight.reason,
+      errorTitle: classified.titleKo,
+      errorMessage: classified.messageKo,
+      errorHint: classified.hintKo,
+      rawError: preflight.message,
+      recoverable: classified.recoverable,
+      retryAllowed: classified.retryAllowed,
+      frames: [],
+      partialFrames: [],
+      width,
+      height,
+      scale,
+      fps: safeFps,
+      poseReady: false,
+      timingQuality: 'invalid',
+    };
+  }
+
+  let { canvas, ctx } = createCanvas(width, height);
+
   // Single-scale target resolution (fixes A01 double-scaling bug)
   const { tx, ty } = resolveTargetToAnalysisPx(targetPoint, width, height, scale);
   // patchRadius / searchRadius are already specified in analysis-canvas px
@@ -196,20 +579,6 @@ export async function analyzeVideoFrames(video, options) {
   const poseStride = options.poseStride ?? (safeFps >= 20 ? 2 : 1);
   const preferUpper = Boolean(options.preferUpper);
   const plateRadiusPx = Number.isFinite(options.plateRadiusPx) ? options.plateRadiusPx : null;
-  const total = timestamps.length;
-
-  // Choose reference frame index closest to targetPoint.timeSec (default 0)
-  let refIdx = 0;
-  if (targetPoint && Number.isFinite(targetPoint.timeSec)) {
-    let bestDiff = Infinity;
-    for (let i = 0; i < total; i++) {
-      const d = Math.abs(timestamps[i] - targetPoint.timeSec);
-      if (d < bestDiff) {
-        bestDiff = d;
-        refIdx = i;
-      }
-    }
-  }
 
   const tracker = new ZNCCTracker({
     patchRadius: adjPatch,
@@ -234,14 +603,43 @@ export async function analyzeVideoFrames(video, options) {
   const readFrameData = async (i, barHint = null) => {
     const reqT = timestamps[i];
     const seekRes = await seekVideo(video, reqT);
+    if (video.readyState !== undefined && video.readyState < 2) {
+      await waitForDecodedFrame(video, 400);
+    }
     const actualTime = Number.isFinite(seekRes.actualTime) ? seekRes.actualTime : reqT;
     const isDuplicateFrame = prevActualTime !== null && Math.abs(actualTime - prevActualTime) < 1e-4;
     if (seekRes.timedOut) timeoutCount++;
     if (isDuplicateFrame) duplicateCount++;
     prevActualTime = actualTime;
 
-    drawVideoFrameRotated(ctx, video, width, height, rot.rotation);
-    const imgData = ctx.getImageData(0, 0, width, height);
+    let imgData;
+    try {
+      drawVideoFrameRotated(ctx, video, width, height, rot.rotation);
+      imgData = ctx.getImageData(0, 0, width, height);
+    } catch (err) {
+      if (isCanvasTaintError(err)) {
+        // Recreate isolated analysis canvas ONCE and verify — never keep reusing a tainted canvas
+        ({ canvas, ctx } = createCanvas(width, height));
+        const recheck = validatePixelAccess(video, { rotationDeg: rot.rotation, createCanvas });
+        if (recheck.ok) {
+          try {
+            drawVideoFrameRotated(ctx, video, width, height, rot.rotation);
+            imgData = ctx.getImageData(0, 0, width, height);
+          } catch (retryErr) {
+            const classified = classifyPixelAccessError(retryErr, { sourceType, pageProtocol, pageOrigin, recoveryAttempted });
+            throw { __barpathPixelError: true, classified, rawError: retryErr?.message || String(retryErr), errorName: retryErr?.name || 'SecurityError' };
+          }
+        } else {
+          const classified = classifyPixelAccessError(
+            recheck.isSecurityError ? { name: recheck.reason, message: recheck.message } : recheck.reason,
+            { sourceType, pageProtocol, pageOrigin, recoveryAttempted }
+          );
+          throw { __barpathPixelError: true, classified, rawError: recheck.message || err?.message || String(err), errorName: recheck.reason || err?.name || 'SecurityError' };
+        }
+      } else {
+        throw err;
+      }
+    }
     const gray = extractGrayscale(imgData.data, width, height);
 
     let pose;
@@ -271,56 +669,69 @@ export async function analyzeVideoFrames(video, options) {
     return { gray, reqT, actualTime, seekTimedOut: seekRes.timedOut, isDuplicateFrame, pose };
   };
 
-  // Pre-capture frames before refIdx if tracking started mid-clip
-  if (grayCache) {
-    for (let i = 0; i < refIdx; i++) {
-      if (signal.cancelled) {
-        return { cancelled: true, frames: [], width, height, scale, fps: safeFps, poseReady, refIdx };
-      }
-      grayCache[i] = await readFrameData(i, { x: tx, y: ty });
-      const framePct = Math.round(((i + 1) / total) * 100);
-      if (i % 3 === 0) {
-        onProgress({ phase: 'analyzing', pct: framePct, framePct, frameIdx: i, total, message: `프레임 준비 ${i + 1}/${total} (${framePct}%)` });
-        await new Promise((r) => setTimeout(r, 0));
-      }
-    }
-  }
-
-  // Track forward from refIdx -> total - 1
   let trackerInitOk = false;
-  let processed = refIdx;
-
-  for (let i = refIdx; i < total; i++) {
-    if (signal.cancelled) {
-      return { cancelled: true, frames: frames.filter(Boolean), width, height, scale, fps: safeFps, poseReady, refIdx };
-    }
-    const barHint = tracker.lastValidX !== null && tracker.lastValidY !== null
-      ? { x: tracker.lastValidX, y: tracker.lastValidY }
-      : { x: tx, y: ty };
-    const fd = await readFrameData(i, barHint);
-    let trackRes;
-    let camDx = 0;
-    let camDy = 0;
-    let camTotalDx = 0;
-    let camTotalDy = 0;
-
-    if (i === refIdx) {
-      trackerInitOk = tracker.init(fd.gray, width, height, tx, ty);
-      if (enableStabilization && trackerInitOk) {
-        stabilizer.init(fd.gray, width, height, tx, ty);
+  try {
+    // Pre-capture frames before refIdx if tracking started mid-clip
+    if (grayCache) {
+      for (let i = 0; i < refIdx; i++) {
+        if (signal.cancelled) {
+          return { cancelled: true, frames: [], width, height, scale, fps: safeFps, poseReady, refIdx };
+        }
+        grayCache[i] = await readFrameData(i, { x: tx, y: ty });
+        const framePct = Math.round(((i + 1) / total) * 100);
+        if (i % 3 === 0) {
+          onProgress({ phase: 'analyzing', pct: framePct, framePct, frameIdx: i, total, message: `프레임 준비 ${i + 1}/${total} (${framePct}%)` });
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
-      if (trackerInitOk) {
-        trackRes = {
-          frameIdx: i,
-          x: tx,
-          y: ty,
-          tracked: true,
-          confidence: 1.0,
-          anchorScore: 1.0,
-          radialScore: 1.0,
-          status: 'tracked',
-        };
-      } else {
+    }
+
+    // Track forward from refIdx -> total - 1
+    let processed = refIdx;
+
+    for (let i = refIdx; i < total; i++) {
+      if (signal.cancelled) {
+        return { cancelled: true, frames: frames.filter(Boolean), width, height, scale, fps: safeFps, poseReady, refIdx };
+      }
+      const barHint = tracker.lastValidX !== null && tracker.lastValidY !== null
+        ? { x: tracker.lastValidX, y: tracker.lastValidY }
+        : { x: tx, y: ty };
+      const fd = await readFrameData(i, barHint);
+      let trackRes;
+      let camDx = 0;
+      let camDy = 0;
+      let camTotalDx = 0;
+      let camTotalDy = 0;
+
+      if (i === refIdx) {
+        trackerInitOk = tracker.init(fd.gray, width, height, tx, ty);
+        if (enableStabilization && trackerInitOk) {
+          stabilizer.init(fd.gray, width, height, tx, ty);
+        }
+        if (trackerInitOk) {
+          trackRes = {
+            frameIdx: i,
+            x: tx,
+            y: ty,
+            tracked: true,
+            confidence: 1.0,
+            anchorScore: 1.0,
+            radialScore: 1.0,
+            status: 'tracked',
+          };
+        } else {
+          trackRes = {
+            frameIdx: i,
+            x: null,
+            y: null,
+            tracked: false,
+            confidence: 0,
+            anchorScore: 0,
+            radialScore: 0,
+            status: 'init_failed',
+          };
+        }
+      } else if (!trackerInitOk) {
         trackRes = {
           frameIdx: i,
           x: null,
@@ -331,65 +742,78 @@ export async function analyzeVideoFrames(video, options) {
           radialScore: 0,
           status: 'init_failed',
         };
+      } else {
+        if (enableStabilization && stabilizer.initialized) {
+          const stab = stabilizer.estimate(fd.gray, width, height);
+          camDx = stab.camDx;
+          camDy = stab.camDy;
+          camTotalDx = stab.totalDx;
+          camTotalDy = stab.totalDy;
+        }
+        trackRes = tracker.trackFrame(fd.gray, width, height, i);
       }
-    } else if (!trackerInitOk) {
-      trackRes = {
-        frameIdx: i,
-        x: null,
-        y: null,
-        tracked: false,
-        confidence: 0,
-        anchorScore: 0,
-        radialScore: 0,
-        status: 'init_failed',
-      };
-    } else {
-      if (enableStabilization && stabilizer.initialized) {
-        const stab = stabilizer.estimate(fd.gray, width, height);
-        camDx = stab.camDx;
-        camDy = stab.camDy;
-        camTotalDx = stab.totalDx;
-        camTotalDy = stab.totalDy;
-      }
-      trackRes = tracker.trackFrame(fd.gray, width, height, i);
-    }
 
-    frames[i] = {
-      frameIdx: i,
-      time: fd.reqT,
-      requestedTime: fd.reqT,
-      actualTime: fd.actualTime,
-      seekTimedOut: fd.seekTimedOut,
-      isDuplicateFrame: fd.isDuplicateFrame,
-      rawX: trackRes.tracked ? trackRes.x : null,
-      rawY: trackRes.tracked ? trackRes.y : null,
-      x: trackRes.tracked ? trackRes.x : null,
-      y: trackRes.tracked ? trackRes.y : null,
-      tracked: trackRes.tracked,
-      confidence: trackRes.confidence,
-      anchorScore: trackRes.anchorScore ?? trackRes.confidence,
-      status: trackRes.status,
-      camDx,
-      camDy,
-      camTotalDx,
-      camTotalDy,
-      pose: fd.pose,
-    };
-
-    processed++;
-    const framePct = Math.round((processed / total) * 100);
-    if (i === refIdx || i === total - 1 || i % 2 === 0) {
-      onProgress({
-        phase: 'analyzing',
-        pct: framePct,
-        framePct,
+      frames[i] = {
         frameIdx: i,
-        total,
+        time: fd.reqT,
+        requestedTime: fd.reqT,
+        actualTime: fd.actualTime,
+        seekTimedOut: fd.seekTimedOut,
+        isDuplicateFrame: fd.isDuplicateFrame,
+        rawX: trackRes.tracked ? trackRes.x : null,
+        rawY: trackRes.tracked ? trackRes.y : null,
+        x: trackRes.tracked ? trackRes.x : null,
+        y: trackRes.tracked ? trackRes.y : null,
+        tracked: trackRes.tracked,
+        confidence: trackRes.confidence,
+        anchorScore: trackRes.anchorScore ?? trackRes.confidence,
         status: trackRes.status,
-        message: `분석 중 ${processed}/${total} (${framePct}%)`,
-      });
+        camDx,
+        camDy,
+        camTotalDx,
+        camTotalDy,
+        pose: fd.pose,
+      };
+
+      processed++;
+      const framePct = Math.round((processed / total) * 100);
+      if (i === refIdx || i === total - 1 || i % 2 === 0) {
+        onProgress({
+          phase: 'analyzing',
+          pct: framePct,
+          framePct,
+          frameIdx: i,
+          total,
+          status: trackRes.status,
+          message: `분석 중 ${processed}/${total} (${framePct}%)`,
+        });
+      }
+      if (i % 3 === 0) await new Promise((r) => setTimeout(r, 0));
     }
-    if (i % 3 === 0) await new Promise((r) => setTimeout(r, 0));
+  } catch (err) {
+    if (err && err.__barpathPixelError) {
+      const c = err.classified;
+      return {
+        cancelled: false,
+        error: c.code,
+        errorName: err.errorName,
+        errorTitle: c.titleKo,
+        errorMessage: c.messageKo,
+        errorHint: c.hintKo,
+        rawError: err.rawError,
+        recoverable: c.recoverable,
+        retryAllowed: c.retryAllowed,
+        frames: [],
+        partialFrames: frames.filter(Boolean),
+        width,
+        height,
+        scale,
+        fps: safeFps,
+        poseReady,
+        timingQuality: 'invalid',
+      };
+    }
+    throw err;
   }
 
   // Track backward from refIdx - 1 -> 0 using the original anchor
