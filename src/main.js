@@ -30,6 +30,8 @@ import {
   toggleSessionTier,
 } from './engines/personalLearning.js';
 import {
+  buildExportTimeline,
+  computeExportDimensions,
   exportCanvasPNG,
   exportFrameCSV,
   exportProjectJSON,
@@ -37,6 +39,7 @@ import {
   exportRepCSV,
   exportSessionJSON,
 } from './engines/exporter.js';
+import { extractSourceVideoTimeline } from './engines/mp4Timeline.js';
 import { generateSyntheticDemoVideo } from './utils/demoGenerator.js';
 import { fmtDeg, fmtDistMm, fmtNum, fmtPct, fmtTime, fmtVel } from './utils/format.js';
 import { renderOverlayFrame } from './ui/canvasRenderer.js';
@@ -136,6 +139,27 @@ const state = {
 
   analyzing: false,
   exporting: false,
+  exportSignal: { cancelled: false },
+  lastExportMeta: null,
+  sourceTimeline: null,
+  exportOptions: {
+    speed: 1,
+    resolution: 'original',
+    format: 'mp4',
+    includeAudio: false,
+    showWatermark: false,
+    trimOnly: false,
+    barbellLock: false,
+    overlays: {
+      barpath: true,
+      skeleton: true,
+      jointAngles: true,
+      hud: true,
+      sticking: true,
+      momentArm: true,
+      refLines: true,
+    },
+  },
   analyzeSignal: { cancelled: false },
   analyzePct: 0,
   analyzeMessage: '',
@@ -549,17 +573,25 @@ function buildAppShell() {
               <div class="card">
                 <div class="card-header">
                   <h3 class="card-title">내보내기 · 프로젝트</h3>
-                  <span class="card-meta">저장 영상 무음</span>
+                  <span class="card-meta" id="lblExportBadge">원본 1x · MP4</span>
                 </div>
+                <button id="btnOpenExportModal" class="btn btn-primary" style="width:100%; margin-bottom:6px; min-height:42px;" type="button">분석 영상 내보내기 설정 (배속·해상도·오디오)</button>
                 <div class="control-grid-2" style="margin-bottom:6px;">
-                  <button id="btnExpVideo" class="btn btn-sm" type="button">분석영상 저장</button>
-                  <button id="btnExpLocked" class="btn btn-sm" type="button">바벨고정 저장</button>
+                  <button id="btnExpVideo" class="btn btn-sm" type="button">빠른 분석영상 1x</button>
+                  <button id="btnExpLocked" class="btn btn-sm" type="button">빠른 바벨고정 1x</button>
                   <button id="btnExpPNG" class="btn btn-sm" type="button">PNG 스냅샷</button>
                   <button id="btnExpFrameCSV" class="btn btn-sm" type="button">프레임 CSV</button>
                   <button id="btnExpRepCSV" class="btn btn-sm" type="button">반복 CSV</button>
                   <button id="btnExpJSON" class="btn btn-sm" type="button">세션 JSON</button>
                 </div>
-                <div class="control-grid-2">
+                <div class="export-progress-wrap" id="exportInlineProgress">
+                  <div class="export-progress-head">
+                    <span id="exportInlineMsg">인코딩 준비 중…</span>
+                    <button id="btnCancelExportInline" class="btn btn-sm btn-danger" type="button" style="min-height:26px; padding:2px 8px;">취소</button>
+                  </div>
+                  <div class="export-progress-bar"><div id="exportInlineBar"></div></div>
+                </div>
+                <div class="control-grid-2" style="margin-top:6px;">
                   <button id="btnSaveProject" class="btn btn-sm btn-sky" type="button">프로젝트 저장</button>
                   <label class="btn btn-sm" style="cursor:pointer;">
                     프로젝트 열기
@@ -613,6 +645,79 @@ function buildAppShell() {
         <div style="display:flex; gap:8px;">
           <button id="btnCamRecStart" class="btn btn-primary" style="flex:1;" type="button">녹화 시작</button>
           <button id="btnCamRecStop" class="btn btn-danger" style="flex:1;" type="button" disabled>녹화 완료</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Video Export Settings Modal -->
+    <div class="modal-backdrop" id="exportModal" role="dialog" aria-modal="true" aria-label="분석 영상 내보내기">
+      <div class="modal-card export-modal-card">
+        <div class="card-header" style="margin-bottom:0;">
+          <h3 class="card-title">분석 영상 내보내기</h3>
+          <button id="btnCloseExportModal" class="btn btn-sm" type="button">닫기</button>
+        </div>
+
+        <div class="export-section">
+          <div class="export-section-label">
+            <span>저장 재생속도</span>
+            <span style="color:var(--muted); font-weight:500;">기본 1x · 미리보기 배속 무관</span>
+          </div>
+          <div class="export-pill-row" id="expSpeedRow">
+            <button type="button" class="export-pill" data-exp-speed="0.25">0.25x</button>
+            <button type="button" class="export-pill" data-exp-speed="0.5">0.5x</button>
+            <button type="button" class="export-pill active" data-exp-speed="1">1x</button>
+            <button type="button" class="export-pill" data-exp-speed="2">2x</button>
+          </div>
+          <div class="export-note">슬로모션 저장 시에도 속도 HUD의 실제 측정값(m/s)은 원본 그대로 유지됩니다.</div>
+        </div>
+
+        <div class="export-section">
+          <div class="export-section-label"><span>저장 해상도</span></div>
+          <div class="export-pill-row cols-3" id="expResRow">
+            <button type="button" class="export-pill active" data-exp-res="original">원본 해상도</button>
+            <button type="button" class="export-pill" data-exp-res="1080p">1080p</button>
+            <button type="button" class="export-pill" data-exp-res="720p">720p 절약</button>
+          </div>
+        </div>
+
+        <div class="export-section">
+          <div class="export-section-label"><span>포함할 분석 정보</span></div>
+          <div class="export-check-grid">
+            <label class="export-check"><input type="checkbox" id="chkExpBarpath" checked /><span>바패스 궤적</span></label>
+            <label class="export-check"><input type="checkbox" id="chkExpPose" checked /><span>AI 골격·관절각</span></label>
+            <label class="export-check"><input type="checkbox" id="chkExpHud" checked /><span>속도 HUD</span></label>
+            <label class="export-check"><input type="checkbox" id="chkExpLock" /><span>바벨 중심 고정</span></label>
+            <label class="export-check"><input type="checkbox" id="chkExpSticking" checked /><span>스티킹 포인트</span></label>
+            <label class="export-check"><input type="checkbox" id="chkExpMoment" checked /><span>모멘트암·기준선</span></label>
+            <label class="export-check" id="lblExpAudio"><input type="checkbox" id="chkExpAudio" /><span>원본 오디오 유지</span></label>
+            <label class="export-check"><input type="checkbox" id="chkExpWatermark" /><span>워터마크 표시</span></label>
+          </div>
+        </div>
+
+        <div class="export-section">
+          <div class="export-section-label"><span>저장 형식</span></div>
+          <div class="export-pill-row cols-2" id="expFormatRow">
+            <button type="button" class="export-pill active" data-exp-fmt="mp4">MP4 (권장)</button>
+            <button type="button" class="export-pill" data-exp-fmt="webm">WebM</button>
+          </div>
+        </div>
+
+        <div class="export-summary-box">
+          <div class="export-summary-main" id="expSummaryMain">예상 영상 길이: —</div>
+          <div class="export-summary-sub" id="expSummarySub">원본 프레임 타임스탬프(PTS)를 보존하여 인코딩합니다.</div>
+        </div>
+
+        <div class="export-progress-wrap" id="exportModalProgress">
+          <div class="export-progress-head">
+            <span id="exportModalMsg">인코딩 준비 중…</span>
+            <span id="exportModalPct">0%</span>
+          </div>
+          <div class="export-progress-bar"><div id="exportModalBar"></div></div>
+        </div>
+
+        <div style="display:flex; gap:8px;">
+          <button id="btnCancelExportModal" class="btn btn-danger" style="display:none; min-height:44px;" type="button">저장 취소</button>
+          <button id="btnStartExportModal" class="btn btn-primary" style="flex:1; min-height:44px;" type="button">영상 저장 시작</button>
         </div>
       </div>
     </div>
@@ -1122,6 +1227,22 @@ async function applyLoadedVideo(candidateVideo, nextUrl, fileOrBlob, name, meta 
   // Recreate clean display canvases for the new video (never clearRect a tainted canvas)
   recreateVideoDisplayCanvases(state.analysisWidth, state.analysisHeight);
 
+  // Reset & asynchronously extract exact source container timeline (MP4 moov / WebM EBML)
+  state.sourceTimeline = null;
+  const thisVideoId = state.videoId;
+  if (fileOrBlob && typeof fileOrBlob.slice === 'function') {
+    extractSourceVideoTimeline(fileOrBlob, state.duration)
+      .then((tl) => {
+        if (!tl || state.videoId !== thisVideoId) return;
+        state.sourceTimeline = tl;
+        if (Number.isFinite(tl.exactDurationSec) && tl.exactDurationSec > 0 && (!Number.isFinite(state.duration) || state.duration <= 0)) {
+          state.duration = tl.exactDurationSec;
+        }
+        window.__updateExportSummary?.();
+      })
+      .catch(() => {});
+  }
+
   if (prevVideo && prevVideo !== activeVideo) releaseVideoElement(prevVideo);
   if (prevUrl && prevUrl !== nextUrl) safeRevokeObjectUrl(prevUrl);
 
@@ -1135,6 +1256,7 @@ async function applyLoadedVideo(candidateVideo, nextUrl, fileOrBlob, name, meta 
   updateQuickKPIs();
   updateTimelineMarkers();
   updateStatusBadges();
+  window.__updateExportSummary?.();
   drawCurrentFrame();
 }
 
@@ -2500,7 +2622,7 @@ function bindUIEvents() {
     });
   });
 
-  // Exports
+  // Exports (WebCodecs exact PTS/VFR timeline + Export Settings Modal)
   const needAnalysis = () => {
     if (!state.analysis) {
       showToast('먼저 분석을 실행하세요.');
@@ -2508,38 +2630,304 @@ function bindUIEvents() {
     }
     return true;
   };
-  const runVideoExport = async (mode) => {
-    if (!needAnalysis()) return;
-    if (state.analyzing || state.exporting) {
-      showToast('진행 중인 작업이 끝난 뒤 저장하세요.');
+
+  function updateExportSummary() {
+    const mainEl = document.getElementById('expSummaryMain');
+    const subEl = document.getElementById('expSummarySub');
+    const badgeEl = document.getElementById('lblExportBadge');
+    const audioChk = document.getElementById('chkExpAudio');
+    const audioLbl = document.getElementById('lblExpAudio');
+    if (!mainEl || !subEl) return;
+
+    const opts = state.exportOptions;
+    if (badgeEl) {
+      badgeEl.textContent = `원본 1x · ${opts.format.toUpperCase()}`;
+    }
+
+    const tl = state.sourceTimeline;
+    const rawDur = Number.isFinite(tl?.exactDurationSec) && tl.exactDurationSec > 0
+      ? tl.exactDurationSec
+      : (Number.isFinite(state.duration) && state.duration > 0 ? state.duration : 0);
+    const dims = computeExportDimensions(state.videoW || 640, state.videoH || 480, state.rotationDeg, opts.resolution);
+    const hasAudioKnown = tl ? Boolean(tl.hasAudioTrack) : null;
+    if (audioChk && audioLbl) {
+      if (hasAudioKnown === false) {
+        audioChk.checked = false;
+        audioChk.disabled = true;
+        opts.includeAudio = false;
+        audioLbl.classList.add('disabled');
+        audioLbl.title = '원본 영상에 오디오 트랙이 없습니다.';
+      } else {
+        audioChk.disabled = false;
+        audioLbl.classList.remove('disabled');
+        audioLbl.title = '';
+      }
+    }
+
+    if (rawDur <= 0) {
+      mainEl.textContent = '예상 영상 길이: —';
+      subEl.textContent = '영상을 불러오면 원본 PTS/FPS 정보를 자동으로 분석합니다.';
       return;
     }
+
+    const previewTl = buildExportTimeline(tl, state.analysis, rawDur, {
+      speed: opts.speed,
+      trimOnly: opts.trimOnly,
+      trimStart: state.trimStart,
+      trimEnd: state.trimEnd,
+      fallbackFps: tl?.avgFps || state.fps || 30,
+    });
+    const fpsTag = `${previewTl.avgFps.toFixed(1)} FPS${previewTl.isVFR ? ' (VFR 보존)' : ''}`;
+    const srcTag = previewTl.source === 'container' ? '원본 PTS 보존' : '분석 시간축 기준';
+    const audioTag = hasAudioKnown === false ? '오디오 없음' : (opts.includeAudio ? '오디오 유지' : '무음');
+    mainEl.textContent = `예상 영상 길이: ${previewTl.expectedDurationSec.toFixed(2)}초`;
+    subEl.textContent = `원본 ${previewTl.sourceDurationSec.toFixed(2)}초 · ${opts.speed}x · ${dims.width}×${dims.height} · ${fpsTag} · ${srcTag} · ${audioTag}`;
+  }
+  window.__updateExportSummary = updateExportSummary;
+
+  const setExportProgressUI = (active, info = {}) => {
+    const inlineWrap = document.getElementById('exportInlineProgress');
+    const inlineMsg = document.getElementById('exportInlineMsg');
+    const inlineBar = document.getElementById('exportInlineBar');
+    const modalWrap = document.getElementById('exportModalProgress');
+    const modalMsg = document.getElementById('exportModalMsg');
+    const modalPct = document.getElementById('exportModalPct');
+    const modalBar = document.getElementById('exportModalBar');
+    const btnStart = document.getElementById('btnStartExportModal');
+    const btnCancelModal = document.getElementById('btnCancelExportModal');
+
+    const pct = Math.max(0, Math.min(100, Math.round(info.pct ?? 0)));
+    const msg = info.message || (active ? `인코딩 중… ${pct}%` : '대기 중');
+    if (inlineWrap) inlineWrap.classList.toggle('show', active);
+    if (inlineMsg) inlineMsg.textContent = msg;
+    if (inlineBar) inlineBar.style.width = `${pct}%`;
+    if (modalWrap) modalWrap.classList.toggle('show', active);
+    if (modalMsg) modalMsg.textContent = msg;
+    if (modalPct) modalPct.textContent = `${pct}%`;
+    if (modalBar) modalBar.style.width = `${pct}%`;
+    if (btnStart) btnStart.disabled = active;
+    if (btnCancelModal) btnCancelModal.style.display = active ? 'inline-flex' : 'none';
+  };
+
+  const syncExportModalControls = () => {
+    const opts = state.exportOptions;
+    document.querySelectorAll('[data-exp-speed]').forEach((b) => {
+      b.classList.toggle('active', Number(b.dataset.expSpeed) === opts.speed);
+    });
+    document.querySelectorAll('[data-exp-res]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.expRes === opts.resolution);
+    });
+    document.querySelectorAll('[data-exp-fmt]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.expFmt === opts.format);
+    });
+    const setChk = (id, v) => {
+      const el = document.getElementById(id);
+      if (el) el.checked = Boolean(v);
+    };
+    setChk('chkExpBarpath', opts.overlays.barpath);
+    setChk('chkExpPose', opts.overlays.skeleton || opts.overlays.jointAngles);
+    setChk('chkExpHud', opts.overlays.hud);
+    setChk('chkExpLock', opts.barbellLock);
+    setChk('chkExpSticking', opts.overlays.sticking);
+    setChk('chkExpMoment', opts.overlays.momentArm || opts.overlays.refLines);
+    setChk('chkExpAudio', opts.includeAudio);
+    setChk('chkExpWatermark', opts.showWatermark);
+    updateExportSummary();
+  };
+
+  const runVideoExport = async (mode, customOpts = {}) => {
+    if (!needAnalysis()) return null;
+    if (state.analyzing || state.exporting) {
+      showToast('진행 중인 작업이 끝난 뒤 저장하세요.');
+      return null;
+    }
     state.exporting = true;
-    showToast(mode === 'locked' ? '바벨고정 무음영상 인코딩 중…' : '무음 분석영상 인코딩 중…', 5000);
+    state.exportSignal = { cancelled: false };
+    const speed = customOpts.speed ?? 1;
+    const resolution = customOpts.resolution ?? 'original';
+    const format = customOpts.format ?? 'mp4';
+    const includeAudio = Boolean(customOpts.includeAudio);
+    const overlays = customOpts.overlays ?? null;
+    const showWatermark = Boolean(customOpts.showWatermark);
+    const trimOnly = Boolean(customOpts.trimOnly);
+    const autoDownload = customOpts.autoDownload !== false;
+
+    setExportProgressUI(true, { pct: 0, message: `${speed}x ${format.toUpperCase()} 인코딩 준비 중…` });
+    showToast(mode === 'locked' ? `바벨고정 ${speed}x 영상 인코딩 중…` : `${speed}x 분석영상 인코딩 중…`, 4000);
     try {
       const res = await exportRenderedVideo(
         activeVideo,
         state.analysis,
-        (ctx, src, w, h, idx, lastAnchor, locked) =>
+        (ctx, src, w, h, idx, lastAnchor, locked, extraOpts = {}) =>
           renderOverlayFrame(ctx, src, w, h, idx, state, {
             forceLocked: locked,
             overrideLastValidAnchor: lastAnchor,
             forExport: true,
+            sampledFrame: extraOpts.sampledFrame ?? null,
+            effectiveFrameIdx: extraOpts.effectiveFrameIdx ?? idx,
+            overlayOverrides: extraOpts.overlayOverrides ?? null,
+            showWatermark: Boolean(extraOpts.showWatermark),
           }),
-        { mode, fps: state.fps, rotationDeg: state.rotationDeg }
+        {
+          mode,
+          format,
+          speed,
+          resolution,
+          includeAudio,
+          overlays,
+          showWatermark,
+          trimOnly,
+          trimStart: state.trimStart,
+          trimEnd: state.trimEnd,
+          fps: state.fps,
+          rotationDeg: state.rotationDeg,
+          sourceTimeline: state.sourceTimeline,
+          sourceFile: state.videoFile,
+          autoDownload,
+          signal: state.exportSignal,
+          onProgress: (p) => setExportProgressUI(true, p),
+          _testHookAfterFrame: customOpts._testHookAfterFrame ?? null,
+        }
       );
-      if (!res.cancelled && res.filename) {
-        showToast(`저장 완료: ${res.filename} (${res.ext.toUpperCase()})`);
+      if (res.cancelled) {
+        showToast('영상 저장을 취소했습니다.');
+        return res;
       }
+      state.lastExportMeta = {
+        ...res,
+        blobSize: res.blob?.size || 0,
+        previewPlaybackRateAtExport: state.playbackRate,
+      };
+      if (res.filename) {
+        const audioNote = includeAudio && res.audioStatus === 'no_audio_track'
+          ? ' · 원본 오디오 없음'
+          : (res.hasAudio ? ' · 오디오 포함' : ' · 무음');
+        showToast(`저장 완료: ${res.expectedDurationSec.toFixed(2)}초 · ${res.exportSpeed}x · ${res.width}×${res.height}${audioNote}`);
+      }
+      return res;
     } catch (err) {
       showToast(`영상 저장 실패: ${err?.message || '인코딩 오류'}`);
+      throw err;
     } finally {
       state.exporting = false;
+      setExportProgressUI(false);
       flushPendingRevokeUrls();
     }
   };
-  document.getElementById('btnExpVideo').addEventListener('click', () => runVideoExport('analyzed'));
-  document.getElementById('btnExpLocked').addEventListener('click', () => runVideoExport('locked'));
+
+  // Export Settings Modal wiring
+  const exportModal = document.getElementById('exportModal');
+  document.getElementById('btnOpenExportModal')?.addEventListener('click', () => {
+    if (!needAnalysis()) return;
+    document.getElementById('toastBox')?.classList.remove('show');
+    // Always default export speed to 1x when opening modal (independent of preview playbackRate)
+    state.exportOptions.speed = 1;
+    state.exportOptions.barbellLock = Boolean(state.barbellLock);
+    state.exportOptions.overlays = { ...state.overlays };
+    syncExportModalControls();
+    exportModal?.classList.add('open');
+  });
+  document.getElementById('btnCloseExportModal')?.addEventListener('click', () => {
+    exportModal?.classList.remove('open');
+  });
+  exportModal?.addEventListener('click', (e) => {
+    if (e.target === exportModal && !state.exporting) exportModal.classList.remove('open');
+  });
+  document.querySelectorAll('[data-exp-speed]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.exportOptions.speed = Number(btn.dataset.expSpeed) || 1;
+      syncExportModalControls();
+    });
+  });
+  document.querySelectorAll('[data-exp-res]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.exportOptions.resolution = btn.dataset.expRes || 'original';
+      syncExportModalControls();
+    });
+  });
+  document.querySelectorAll('[data-exp-fmt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.exportOptions.format = btn.dataset.expFmt || 'mp4';
+      syncExportModalControls();
+    });
+  });
+  const bindExpChk = (id, fn) => {
+    document.getElementById(id)?.addEventListener('change', (e) => {
+      fn(Boolean(e.target.checked));
+      updateExportSummary();
+    });
+  };
+  bindExpChk('chkExpBarpath', (v) => { state.exportOptions.overlays.barpath = v; });
+  bindExpChk('chkExpPose', (v) => {
+    state.exportOptions.overlays.skeleton = v;
+    state.exportOptions.overlays.jointAngles = v;
+  });
+  bindExpChk('chkExpHud', (v) => { state.exportOptions.overlays.hud = v; });
+  bindExpChk('chkExpLock', (v) => { state.exportOptions.barbellLock = v; });
+  bindExpChk('chkExpSticking', (v) => { state.exportOptions.overlays.sticking = v; });
+  bindExpChk('chkExpMoment', (v) => {
+    state.exportOptions.overlays.momentArm = v;
+    state.exportOptions.overlays.refLines = v;
+  });
+  bindExpChk('chkExpAudio', (v) => { state.exportOptions.includeAudio = v; });
+  bindExpChk('chkExpWatermark', (v) => { state.exportOptions.showWatermark = v; });
+
+  const cancelExport = () => {
+    if (state.exporting) {
+      state.exportSignal.cancelled = true;
+      showToast('저장 취소 요청 중…');
+    }
+  };
+  document.getElementById('btnCancelExportInline')?.addEventListener('click', cancelExport);
+  document.getElementById('btnCancelExportModal')?.addEventListener('click', cancelExport);
+
+  document.getElementById('btnStartExportModal')?.addEventListener('click', async () => {
+    const opts = state.exportOptions;
+    const mode = opts.barbellLock ? 'locked' : 'analyzed';
+    try {
+      const res = await runVideoExport(mode, {
+        speed: opts.speed,
+        resolution: opts.resolution,
+        format: opts.format,
+        includeAudio: opts.includeAudio,
+        overlays: { ...opts.overlays },
+        showWatermark: opts.showWatermark,
+        trimOnly: opts.trimOnly,
+      });
+      if (res && !res.cancelled) {
+        exportModal?.classList.remove('open');
+      }
+    } catch {
+      // toast already displayed
+    }
+  });
+
+  // Quick 1x export buttons (ALWAYS 1x original speed, original resolution, MP4)
+  document.getElementById('btnExpVideo').addEventListener('click', () => {
+    runVideoExport('analyzed', { speed: 1, resolution: 'original', format: 'mp4', includeAudio: false }).catch(() => {});
+  });
+  document.getElementById('btnExpLocked').addEventListener('click', () => {
+    runVideoExport('locked', { speed: 1, resolution: 'original', format: 'mp4', includeAudio: false }).catch(() => {});
+  });
+
+  // Read-only test & diagnostic hook (does not alter normal user behavior)
+  window.__barpathTestExport = {
+    getLastMeta: () => state.lastExportMeta,
+    getSourceTimeline: () => state.sourceTimeline,
+    getPlaybackRate: () => state.playbackRate,
+    cancel: cancelExport,
+    run: async (mode = 'analyzed', opts = {}) => {
+      const res = await runVideoExport(mode, { ...opts, autoDownload: false });
+      if (!res || res.cancelled || !res.blob) return res;
+      const bytes = new Uint8Array(await res.blob.arrayBuffer());
+      let bin = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      return { ...res, blob: undefined, base64: btoa(bin), blobSize: bytes.length };
+    },
+  };
   document.getElementById('btnExpPNG').addEventListener('click', async () => {
     if (!state.videoUrl) {
       showToast('저장할 영상 프레임이 없습니다.');

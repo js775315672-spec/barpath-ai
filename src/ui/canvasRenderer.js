@@ -23,24 +23,38 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
     forExport = false,
     videoDisplayCtx = null,
     allowLoupePixels = true,
+    sampledFrame = null,
+    effectiveFrameIdx = null,
+    overlayOverrides = null,
+    showWatermark = false,
   } = options;
 
   const analysis = state.analysis;
-  const frame = analysis?.frames?.[frameIdx] || null;
-  const overlays = state.overlays || {};
+  const resolvedFrameIdx = Number.isFinite(effectiveFrameIdx) ? effectiveFrameIdx : frameIdx;
+  const frame = sampledFrame !== null ? sampledFrame : (analysis?.frames?.[resolvedFrameIdx] || null);
+  const overlays = overlayOverrides ? { ...(state.overlays || {}), ...overlayOverrides } : (state.overlays || {});
   const isLocked = forceLocked !== null ? forceLocked : Boolean(state.barbellLock);
   const showCompare = forceLocked === null && !forExport && Boolean(state.compareMode);
   const separatedLayers = Boolean(videoDisplayCtx);
 
+  // Resolution-independent scaling from analysis space -> output render canvas space
+  const analysisW = Number.isFinite(analysis?.width) && analysis.width > 0 ? analysis.width : width;
+  const analysisH = Number.isFinite(analysis?.height) && analysis.height > 0 ? analysis.height : height;
+  const sx = analysisW > 0 ? width / analysisW : 1;
+  const sy = analysisH > 0 ? height / analysisH : 1;
+  const uiScale = forExport ? Math.max(1, Math.min(width, height) / 480) : 1;
+  const toOutX = (x) => x * sx;
+  const toOutY = (y) => y * sy;
+
   // Offscreen buffer for analyzed frame when split compare is active
   const drawAnalyzed = (targetCtx, lockEnabled) => {
-    let mapX = (x) => x;
-    let mapY = (y) => y;
+    let mapX = toOutX;
+    let mapY = toOutY;
 
     if (lockEnabled) {
       let lastAnchor = overrideLastValidAnchor;
       if (!lastAnchor && analysis?.frames) {
-        for (let k = frameIdx; k >= 0; k--) {
+        for (let k = Math.min(analysis.frames.length - 1, resolvedFrameIdx); k >= 0; k--) {
           const fk = analysis.frames[k];
           if (fk?.tracked && Number.isFinite(fk.rawX) && Number.isFinite(fk.rawY)) {
             lastAnchor = { x: fk.rawX, y: fk.rawY };
@@ -48,24 +62,25 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
           }
         }
       }
-      const anchor = resolveLockAnchor(frame, lastAnchor, width, height);
+      const rawAnchor = resolveLockAnchor(frame, lastAnchor, analysisW, analysisH);
+      const scaledAnchor = { x: rawAnchor.x * sx, y: rawAnchor.y * sy, isHeld: rawAnchor.isHeld };
       if (separatedLayers) {
         const tf = renderBarbellLockedFrame(videoDisplayCtx, sourceCanvas, width, height, {
-          anchor,
+          anchor: scaledAnchor,
           zoom: state.lockZoom ?? 1.15,
           blurMargins: state.blurMargins !== false,
         });
-        mapX = tf.toScreenX;
-        mapY = tf.toScreenY;
+        mapX = (x) => tf.toScreenX(x * sx);
+        mapY = (y) => tf.toScreenY(y * sy);
         targetCtx.clearRect(0, 0, width, height);
       } else {
         const tf = renderBarbellLockedFrame(targetCtx, sourceCanvas, width, height, {
-          anchor,
+          anchor: scaledAnchor,
           zoom: state.lockZoom ?? 1.15,
           blurMargins: state.blurMargins !== false,
         });
-        mapX = tf.toScreenX;
-        mapY = tf.toScreenY;
+        mapX = (x) => tf.toScreenX(x * sx);
+        mapY = (y) => tf.toScreenY(y * sy);
       }
     } else if (separatedLayers) {
       videoDisplayCtx.save();
@@ -86,8 +101,8 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       const ry = mapY(analysis.barpath.refLineY);
       targetCtx.save();
       targetCtx.strokeStyle = 'rgba(250, 204, 21, 0.72)';
-      targetCtx.lineWidth = 1.6;
-      targetCtx.setLineDash([6, 5]);
+      targetCtx.lineWidth = 1.6 * uiScale;
+      targetCtx.setLineDash([6 * uiScale, 5 * uiScale]);
       targetCtx.beginPath();
       targetCtx.moveTo(rx, 0);
       targetCtx.lineTo(rx, height);
@@ -113,9 +128,9 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       targetCtx.lineCap = 'round';
       targetCtx.lineJoin = 'round';
       const totalFrames = analysis.frames.length;
-      const limit = Math.min(totalFrames - 1, Math.max(0, frameIdx));
+      const limit = Math.min(totalFrames - 1, Math.max(0, resolvedFrameIdx));
       const activeRep = analysis?.vbt?.reps?.find(
-        (r) => frameIdx >= r.startFrame && frameIdx <= r.endFrame
+        (r) => resolvedFrameIdx >= r.startFrame && resolvedFrameIdx <= r.endFrame
       ) || null;
 
       const drawSegment = (i, styleOpts) => {
@@ -139,7 +154,7 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
         if (isGrind) color = '#ef4444';
 
         targetCtx.strokeStyle = color;
-        targetCtx.lineWidth = styleOpts.lineWidth;
+        targetCtx.lineWidth = styleOpts.lineWidth * uiScale;
         targetCtx.globalAlpha = styleOpts.alpha;
         targetCtx.beginPath();
         targetCtx.moveTo(px, py);
@@ -179,9 +194,9 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
           const lx = mapX(analysis.frames[li].rawX);
           const ly = mapY(analysis.frames[li].rawY);
           targetCtx.strokeStyle = '#ef4444';
-          targetCtx.lineWidth = 2;
+          targetCtx.lineWidth = 2 * uiScale;
           targetCtx.beginPath();
-          targetCtx.arc(lx, ly, 6, 0, Math.PI * 2);
+          targetCtx.arc(lx, ly, 6 * uiScale, 0, Math.PI * 2);
           targetCtx.stroke();
         }
       }
@@ -199,8 +214,8 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       const jy = mapY(maJoint.y);
       targetCtx.save();
       targetCtx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
-      targetCtx.lineWidth = 1.8;
-      targetCtx.setLineDash([4, 3]);
+      targetCtx.lineWidth = 1.8 * uiScale;
+      targetCtx.setLineDash([4 * uiScale, 3 * uiScale]);
       targetCtx.beginPath();
       targetCtx.moveTo(bx, by);
       targetCtx.lineTo(bx, jy);
@@ -213,8 +228,8 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       const maCm = isUpperEx ? frame.bio?.shoulderMomentArmCm : frame.bio?.hipMomentArmCm;
       if (Number.isFinite(maCm)) {
         targetCtx.fillStyle = '#facc15';
-        targetCtx.font = 'bold 11px ui-monospace, monospace';
-        targetCtx.fillText(`${isUpperEx ? '어깨 ' : ''}${maCm.toFixed(1)}cm`, (bx + jx) / 2 - 22, jy - 6);
+        targetCtx.font = `bold ${Math.round(11 * uiScale)}px ui-monospace, monospace`;
+        targetCtx.fillText(`${isUpperEx ? '어깨 ' : ''}${maCm.toFixed(1)}cm`, (bx + jx) / 2 - 22 * uiScale, jy - 6 * uiScale);
       }
       targetCtx.restore();
     }
@@ -225,7 +240,7 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       const lms = frame.pose.landmarks;
       targetCtx.save();
       targetCtx.strokeStyle = 'rgba(56, 189, 248, 0.88)';
-      targetCtx.lineWidth = 2.4;
+      targetCtx.lineWidth = 2.4 * uiScale;
       for (const [a, b] of POSE_CONNECTIONS) {
         const pa = lms[a];
         const pb = lms[b];
@@ -240,7 +255,7 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
         const p = lms[id];
         if (!lmOk(p)) continue;
         targetCtx.beginPath();
-        targetCtx.arc(mapX(p.x), mapY(p.y), 3.4, 0, Math.PI * 2);
+        targetCtx.arc(mapX(p.x), mapY(p.y), 3.4 * uiScale, 0, Math.PI * 2);
         targetCtx.fill();
       }
       targetCtx.restore();
@@ -249,16 +264,17 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
     // 5. Joint angles overlay (Sky Blue) — region-specific & gated on pose.valid
     if (overlays.jointAngles && frame?.pose?.valid && frame?.pose?.joints && frame?.pose?.angles) {
       const { joints, angles } = frame.pose;
+      const fontPx = Math.round(11 * uiScale);
       const label = (pt, txt) => {
         if (!pt || !txt) return;
-        const sx = mapX(pt.x) + 8;
-        const sy = mapY(pt.y) - 6;
-        targetCtx.font = 'bold 11px ui-monospace, monospace';
-        const w = targetCtx.measureText(txt).width + 6;
+        const sxPt = mapX(pt.x) + 8 * uiScale;
+        const syPt = mapY(pt.y) - 6 * uiScale;
+        targetCtx.font = `bold ${fontPx}px ui-monospace, monospace`;
+        const w = targetCtx.measureText(txt).width + 6 * uiScale;
         targetCtx.fillStyle = 'rgba(9, 12, 16, 0.78)';
-        targetCtx.fillRect(sx - 3, sy - 11, w, 15);
+        targetCtx.fillRect(sxPt - 3 * uiScale, syPt - fontPx, w, fontPx + 4 * uiScale);
         targetCtx.fillStyle = '#38bdf8';
-        targetCtx.fillText(txt, sx, sy);
+        targetCtx.fillText(txt, sxPt, syPt);
       };
       targetCtx.save();
       if (isUpperEx) {
@@ -281,53 +297,63 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
         const ty = mapY(frame.rawY);
         const isLowConf = (frame.confidence ?? 1) < 0.72;
         const isEcc = Number.isFinite(frame.vyMs) ? frame.vyMs < -0.04 : (Number.isFinite(frame.vyPxS) && frame.vyPxS < -8);
+        const isSticking = Boolean(overlays.sticking && frame.isGrinding);
         let color = isEcc ? '#38bdf8' : '#22c55e';
         if (isLowConf) color = '#facc15';
-        if (frame.isGrinding) color = '#ef4444';
+        if (frame.isGrinding && overlays.sticking !== false) color = '#ef4444';
 
         targetCtx.save();
+        if (isSticking) {
+          targetCtx.strokeStyle = 'rgba(239, 68, 68, 0.55)';
+          targetCtx.lineWidth = 3.2 * uiScale;
+          targetCtx.beginPath();
+          targetCtx.arc(tx, ty, 20 * uiScale, 0, Math.PI * 2);
+          targetCtx.stroke();
+        }
         targetCtx.strokeStyle = color;
-        targetCtx.lineWidth = 2.4;
+        targetCtx.lineWidth = 2.4 * uiScale;
         targetCtx.beginPath();
-        targetCtx.arc(tx, ty, 11, 0, Math.PI * 2);
+        targetCtx.arc(tx, ty, 11 * uiScale, 0, Math.PI * 2);
         targetCtx.stroke();
         // Precision crosshair ticks centered on plate
-        targetCtx.lineWidth = 1.4;
+        targetCtx.lineWidth = 1.4 * uiScale;
         targetCtx.beginPath();
-        targetCtx.moveTo(tx - 16, ty);
-        targetCtx.lineTo(tx - 6, ty);
-        targetCtx.moveTo(tx + 6, ty);
-        targetCtx.lineTo(tx + 16, ty);
-        targetCtx.moveTo(tx, ty - 16);
-        targetCtx.lineTo(tx, ty - 6);
-        targetCtx.moveTo(tx, ty + 6);
-        targetCtx.lineTo(tx, ty + 16);
+        targetCtx.moveTo(tx - 16 * uiScale, ty);
+        targetCtx.lineTo(tx - 6 * uiScale, ty);
+        targetCtx.moveTo(tx + 6 * uiScale, ty);
+        targetCtx.lineTo(tx + 16 * uiScale, ty);
+        targetCtx.moveTo(tx, ty - 16 * uiScale);
+        targetCtx.lineTo(tx, ty - 6 * uiScale);
+        targetCtx.moveTo(tx, ty + 6 * uiScale);
+        targetCtx.lineTo(tx, ty + 16 * uiScale);
         targetCtx.stroke();
         targetCtx.fillStyle = color;
         targetCtx.beginPath();
-        targetCtx.arc(tx, ty, 3, 0, Math.PI * 2);
+        targetCtx.arc(tx, ty, 3 * uiScale, 0, Math.PI * 2);
         targetCtx.fill();
 
         // Active rep number badge synced to current frame
         const activeRep = analysis?.vbt?.reps?.find(
-          (r) => frameIdx >= r.startFrame && frameIdx <= r.endFrame
+          (r) => resolvedFrameIdx >= r.startFrame && resolvedFrameIdx <= r.endFrame
         );
-        if (activeRep) {
-          const phaseTxt = isEcc ? '하강' : '상승';
-          const repLabel = `${activeRep.repIndex}회 ${phaseTxt}`;
-          targetCtx.font = 'bold 10px system-ui, sans-serif';
-          const lw = targetCtx.measureText(repLabel).width + 8;
-          targetCtx.fillStyle = 'rgba(9, 12, 16, 0.88)';
-          targetCtx.fillRect(tx + 13, ty - 19, lw, 16);
-          targetCtx.fillStyle = color;
-          targetCtx.fillText(repLabel, tx + 17, ty - 7);
+        if (activeRep || isSticking) {
+          const phaseTxt = isSticking ? '스티킹' : (isEcc ? '하강' : '상승');
+          const repLabel = activeRep ? `${activeRep.repIndex}회 ${phaseTxt}` : '스티킹';
+          const badgeFont = Math.round(10 * uiScale);
+          targetCtx.font = `bold ${badgeFont}px system-ui, sans-serif`;
+          const lw = targetCtx.measureText(repLabel).width + 8 * uiScale;
+          const bh = Math.round(16 * uiScale);
+          targetCtx.fillStyle = isSticking ? 'rgba(127, 29, 29, 0.92)' : 'rgba(9, 12, 16, 0.88)';
+          targetCtx.fillRect(tx + 13 * uiScale, ty - bh - 3 * uiScale, lw, bh);
+          targetCtx.fillStyle = isSticking ? '#fecaca' : color;
+          targetCtx.fillText(repLabel, tx + 17 * uiScale, ty - 7 * uiScale);
         }
         targetCtx.restore();
       } else {
         targetCtx.save();
         targetCtx.fillStyle = 'rgba(239, 68, 68, 0.90)';
-        targetCtx.font = 'bold 12px system-ui, sans-serif';
-        targetCtx.fillText('추적 손실 (선 끊김 · 속도 계산 제외)', 12, height - 14);
+        targetCtx.font = `bold ${Math.round(12 * uiScale)}px system-ui, sans-serif`;
+        targetCtx.fillText('추적 손실 (선 끊김 · 속도 계산 제외)', 12 * uiScale, height - 14 * uiScale);
         targetCtx.restore();
       }
     } else if (state.targetPoint && !forExport) {
@@ -360,8 +386,8 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
     }
 
     const resolvePt = (pt) => ({
-      x: Number.isFinite(pt?.u) ? pt.u * width : pt.x,
-      y: Number.isFinite(pt?.v) ? pt.v * height : pt.y,
+      x: Number.isFinite(pt?.u) ? pt.u * analysisW : pt.x,
+      y: Number.isFinite(pt?.v) ? pt.v * analysisH : pt.y,
     });
 
     // 6b. Custom Rail Axis vector (A -> B) for machines (C01)
@@ -375,8 +401,8 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       const by = mapY(rpB.y);
       targetCtx.save();
       targetCtx.strokeStyle = '#38bdf8';
-      targetCtx.lineWidth = 2.4;
-      targetCtx.setLineDash([8, 4]);
+      targetCtx.lineWidth = 2.4 * uiScale;
+      targetCtx.setLineDash([8 * uiScale, 4 * uiScale]);
       targetCtx.beginPath();
       targetCtx.moveTo(ax, ay);
       targetCtx.lineTo(bx, by);
@@ -384,14 +410,14 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       targetCtx.setLineDash([]);
       targetCtx.fillStyle = '#38bdf8';
       targetCtx.beginPath();
-      targetCtx.arc(ax, ay, 4.5, 0, Math.PI * 2);
+      targetCtx.arc(ax, ay, 4.5 * uiScale, 0, Math.PI * 2);
       targetCtx.fill();
       targetCtx.beginPath();
-      targetCtx.arc(bx, by, 5.5, 0, Math.PI * 2);
+      targetCtx.arc(bx, by, 5.5 * uiScale, 0, Math.PI * 2);
       targetCtx.fill();
-      targetCtx.font = 'bold 11px system-ui, sans-serif';
-      targetCtx.fillText('A', ax + 7, ay - 6);
-      targetCtx.fillText('B (밀기 방향)', bx + 7, by - 6);
+      targetCtx.font = `bold ${Math.round(11 * uiScale)}px system-ui, sans-serif`;
+      targetCtx.fillText('A', ax + 7 * uiScale, ay - 6 * uiScale);
+      targetCtx.fillText('B (밀기 방향)', bx + 7 * uiScale, by - 6 * uiScale);
       targetCtx.restore();
     }
 
@@ -475,7 +501,7 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       targetCtx.restore();
     }
 
-    // 10. Live instrument HUD badge (configurable position & opacity)
+    // 10. Live instrument HUD badge (configurable position & opacity; ALWAYS uses real physical velocity!)
     if (overlays.hud && analysis) {
       const vbt = analysis.vbt?.summary || {};
       const err = analysis.barpath?.overall?.errorRatePct;
@@ -486,35 +512,57 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
         `반복 ${vbt.totalReps ?? '—'} · 속도손실 ${fmtPct(vbt.velocityLossPct)} · 오차 ${fmtPct(err)}`,
       ];
       if (frame && !frame.tracked) lines.push('⚠ 추적 손실 구간');
-      if (frame?.isGrinding) lines.push('● 그라인딩 감지');
+      if (frame?.isGrinding && overlays.sticking !== false) lines.push('● 스티킹 / 그라인딩 감지');
 
       targetCtx.save();
-      const boxW = Math.min(276, width - 16);
-      const boxH = lines.length * 16 + 12;
+      const fontPx = Math.round(11 * uiScale);
+      const lineH = Math.round(16 * uiScale);
+      const padX = Math.round(8 * uiScale);
+      const padY = Math.round(6 * uiScale);
+      const boxW = Math.min(Math.round(284 * uiScale), width - Math.round(16 * uiScale));
+      const boxH = lines.length * lineH + padY * 2;
       const pos = state.hudPosition || 'tl';
-      const topSafe = forExport ? 8 : Math.max(54, Math.round(height * 0.15));
-      const hudX = (pos === 'tr' || pos === 'br') ? Math.max(8, width - boxW - 8) : 8;
-      const hudY = (pos === 'bl' || pos === 'br') ? Math.max(topSafe, height - boxH - 10) : topSafe;
+      const topSafe = forExport ? Math.round(10 * uiScale) : Math.max(54, Math.round(height * 0.15));
+      const hudX = (pos === 'tr' || pos === 'br') ? Math.max(padX, width - boxW - padX) : padX;
+      const hudY = (pos === 'bl' || pos === 'br') ? Math.max(topSafe, height - boxH - Math.round(10 * uiScale)) : topSafe;
       const rawAlpha = Number.isFinite(state.hudOpacity) ? state.hudOpacity : 0.68;
       const hudAlpha = Math.max(0.2, Math.min(0.95, rawAlpha));
 
       targetCtx.fillStyle = `rgba(9, 12, 16, ${hudAlpha.toFixed(2)})`;
       targetCtx.strokeStyle = `rgba(51, 65, 85, ${Math.min(0.95, hudAlpha + 0.12).toFixed(2)})`;
-      targetCtx.lineWidth = 1;
+      targetCtx.lineWidth = Math.max(1, uiScale);
       targetCtx.fillRect(hudX, hudY, boxW, boxH);
       targetCtx.strokeRect(hudX, hudY, boxW, boxH);
       lines.forEach((ln, idx) => {
-        targetCtx.font = idx === 0 ? 'bold 11px ui-monospace, monospace' : '11px ui-monospace, monospace';
-        const isAlert = ln.includes('추적 손실') || ln.includes('그라인딩');
+        targetCtx.font = idx === 0 ? `bold ${fontPx}px ui-monospace, monospace` : `${fontPx}px ui-monospace, monospace`;
+        const isAlert = ln.includes('추적 손실') || ln.includes('스티킹') || ln.includes('그라인딩');
         targetCtx.fillStyle = isAlert ? '#ef4444' : idx === 0 ? '#22c55e' : '#f3f4f6';
-        targetCtx.fillText(ln, hudX + 8, hudY + 15 + idx * 16);
+        targetCtx.fillText(ln, hudX + padX, hudY + padY + fontPx + idx * lineH);
       });
       if (lockEnabled) {
-        targetCtx.fillStyle = 'rgba(34, 197, 94, 0.9)';
-        targetCtx.font = 'bold 10px system-ui, sans-serif';
-        const lockX = (pos === 'tr') ? 10 : width - 78;
-        targetCtx.fillText('바벨 고정 ON', lockX, topSafe + 14);
+        targetCtx.fillStyle = 'rgba(34, 197, 94, 0.92)';
+        targetCtx.font = `bold ${Math.round(10 * uiScale)}px system-ui, sans-serif`;
+        const lockX = (pos === 'tr') ? Math.round(10 * uiScale) : width - Math.round(82 * uiScale);
+        targetCtx.fillText('바벨 고정 ON', lockX, topSafe + Math.round(14 * uiScale));
       }
+      targetCtx.restore();
+    }
+
+    // 10b. Optional export watermark
+    if (showWatermark) {
+      targetCtx.save();
+      const wmFont = Math.round(11 * uiScale);
+      const wmTxt = 'BARPATH AI';
+      targetCtx.font = `bold ${wmFont}px ui-monospace, monospace`;
+      const tw = targetCtx.measureText(wmTxt).width;
+      const padX = Math.round(8 * uiScale);
+      const padY = Math.round(4 * uiScale);
+      const wx = width - tw - padX * 2 - Math.round(10 * uiScale);
+      const wy = height - wmFont - padY * 2 - Math.round(10 * uiScale);
+      targetCtx.fillStyle = 'rgba(9, 12, 16, 0.52)';
+      targetCtx.fillRect(wx, wy, tw + padX * 2, wmFont + padY * 2);
+      targetCtx.fillStyle = 'rgba(243, 244, 246, 0.88)';
+      targetCtx.fillText(wmTxt, wx + padX, wy + wmFont + padY - Math.round(1 * uiScale));
       targetCtx.restore();
     }
   };
