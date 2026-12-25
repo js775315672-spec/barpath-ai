@@ -5,9 +5,9 @@
 
 import { rotatePoint, scaleCalibrationForWidth } from './calibration.js';
 import { getExerciseProfile, evaluateExerciseSpecifics } from './exerciseProfiles.js';
-import { smoothPoseAngles, summarizePoseMetrics, validatePoseTemporalAndBones } from './poseAI.js';
+import { interpolateShortPoseGaps, smoothPoseAngles, summarizePoseMetrics, validatePoseTemporalAndBones } from './poseAI.js';
 import { analyzeBarPath } from './barpath.js';
-import { computeKinematics, computeVBTMetrics, segmentReps } from './vbt.js';
+import { computeKinematics, computeVBTMetrics, estimateRailAxisFromTrajectory, segmentReps } from './vbt.js';
 import { analyzeBiomechanics } from './biomechanics.js';
 import { analyzeStickingPoints } from './stickingPoint.js';
 import { summarizeLostSegments } from './tracker.js';
@@ -50,6 +50,7 @@ export function runPostProcessing(rawFrames, options = {}) {
     personalProfile = null,
     stabilizationEnabled = true,
     railAxis = null,
+    autoDetectRailAxis = false,
     timingQuality = 'exact',
     isDemoVideo = false,
     subjective = null,
@@ -59,7 +60,7 @@ export function runPostProcessing(rawFrames, options = {}) {
   const cx = width / 2;
   const cy = height / 2;
   const effectiveCalibration = scaleCalibrationForWidth(calibration, width);
-  const effectiveRailAxis =
+  let effectiveRailAxis =
     railAxis?.pA && railAxis?.pB
       ? {
           pA: {
@@ -120,8 +121,20 @@ export function runPostProcessing(rawFrames, options = {}) {
     };
   });
 
+  // Auto-detect linear rail axis via PCA when machine lift lacks manual railAxis
+  let railAxisAutoDetected = false;
+  if (autoDetectRailAxis && exerciseConfig.requiresRailAxis && !effectiveRailAxis) {
+    const autoAxis = estimateRailAxisFromTrajectory(frames);
+    if (autoAxis) {
+      effectiveRailAxis = autoAxis;
+      railAxisAutoDetected = true;
+    }
+  }
+
   // Bone-length & single-frame jump sanity check on cloned frames
   const poseSanity = validatePoseTemporalAndBones(frames, width, height);
+  // Interpolate ONLY short skipped/missing gaps bracketed by valid poses on the same side
+  const poseInterp = interpolateShortPoseGaps(frames, width, height);
   const frameTimes = frames.map((f, idx) => (Number.isFinite(f.time) ? f.time : idx / 24));
 
   // Compute smoothed angles into separate array WITHOUT modifying raw pose.angles
@@ -135,6 +148,7 @@ export function runPostProcessing(rawFrames, options = {}) {
   const poseSummary = summarizePoseMetrics(frames);
   poseSummary.rejectedBoneSpikes = poseSanity.rejectedBoneSpikes;
   poseSummary.rejectedJumps = poseSanity.rejectedJumps;
+  poseSummary.interpolatedPoseFrames = poseInterp.interpolatedFrames;
 
   const lostSummary = summarizeLostSegments(frames);
 
@@ -195,6 +209,7 @@ export function runPostProcessing(rawFrames, options = {}) {
     tiltDeg,
     stabilizationEnabled,
     railAxis: effectiveRailAxis,
+    railAxisAutoDetected,
     timingQuality,
     isDemoVideo,
     width,

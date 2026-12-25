@@ -53,6 +53,100 @@ export function resolveRailAxisUnit(railAxis) {
   return null;
 }
 
+/**
+ * Estimates the linear rail axis of a sled machine (e.g. Hack Squat, Leg Press)
+ * using 2D covariance PCA over stabilized tracked coordinates.
+ * Returns null if fewer than 12 points, span < 24px, or linearity < 0.85.
+ */
+export function estimateRailAxisFromTrajectory(frames) {
+  if (!Array.isArray(frames) || frames.length < 12) return null;
+  const pts = [];
+  for (const f of frames) {
+    if (!f || !f.tracked) continue;
+    const x = Number.isFinite(f.stabX) ? f.stabX : (Number.isFinite(f.rawX) ? f.rawX : f.x);
+    const y = Number.isFinite(f.stabY) ? f.stabY : (Number.isFinite(f.rawY) ? f.rawY : f.y);
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      pts.push({ x, y });
+    }
+  }
+  if (pts.length < 12) return null;
+
+  let mx = 0;
+  let my = 0;
+  for (const p of pts) { mx += p.x; my += p.y; }
+  mx /= pts.length;
+  my /= pts.length;
+
+  let cxx = 0;
+  let cyy = 0;
+  let cxy = 0;
+  for (const p of pts) {
+    const dx = p.x - mx;
+    const dy = p.y - my;
+    cxx += dx * dx;
+    cyy += dy * dy;
+    cxy += dx * dy;
+  }
+  cxx /= pts.length;
+  cyy /= pts.length;
+  cxy /= pts.length;
+
+  const trace = cxx + cyy;
+  if (trace < 1e-3) return null;
+  const diff = cxx - cyy;
+  const disc = Math.sqrt(diff * diff + 4 * cxy * cxy);
+  const lambda1 = 0.5 * (trace + disc);
+  const lambda2 = 0.5 * (trace - disc);
+  const linearity = lambda1 / Math.max(1e-6, lambda1 + Math.max(0, lambda2));
+  if (linearity < 0.85) return null;
+
+  // Principal eigenvector for lambda1
+  let ux = cxy;
+  let uy = lambda1 - cxx;
+  if (Math.hypot(ux, uy) < 1e-6) {
+    ux = cxx >= cyy ? 1 : 0;
+    uy = cxx >= cyy ? 0 : 1;
+  } else {
+    const mag = Math.hypot(ux, uy);
+    ux /= mag;
+    uy /= mag;
+  }
+
+  // Orient upward (negative screen Y) for vertical/inclined lifts, else positive X for horizontal leg press
+  if (Math.abs(uy) > 0.15) {
+    if (uy > 0) { ux = -ux; uy = -uy; }
+  } else if (ux < 0) {
+    ux = -ux;
+    uy = -uy;
+  }
+
+  let minProj = Infinity;
+  let maxProj = -Infinity;
+  for (const p of pts) {
+    const proj = (p.x - mx) * ux + (p.y - my) * uy;
+    if (proj < minProj) minProj = proj;
+    if (proj > maxProj) maxProj = proj;
+  }
+  const spanPx = maxProj - minProj;
+  if (spanPx < 24) return null;
+
+  const pA = { x: mx + ux * minProj, y: my + uy * minProj };
+  const pB = { x: mx + ux * maxProj, y: my + uy * maxProj };
+  // Angle from horizontal (positive upward inclination in [0, 90])
+  const angleDeg = Math.abs((Math.atan2(-uy, Math.abs(ux)) * 180) / Math.PI);
+
+  return {
+    pA,
+    pB,
+    ux,
+    uy,
+    angleDeg,
+    linearity,
+    spanPx,
+    isAutoDetected: true,
+  };
+}
+
 function projectFrame(frame, axisUnit) {
   if (!frame || !frame.tracked) return { s: null, perp: null };
   const x = Number.isFinite(frame.stabX) ? frame.stabX : frame.x;

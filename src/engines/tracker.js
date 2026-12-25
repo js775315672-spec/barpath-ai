@@ -20,6 +20,10 @@ export function extractGrayscale(rgba, width, height) {
   return gray;
 }
 
+export function extractGrayscaleROI(rgba, roiW, roiH) {
+  return extractGrayscale(rgba, roiW, roiH);
+}
+
 function extractNormalizedPatch(gray, width, height, cx, cy, radius) {
   const size = radius * 2 + 1;
   const x0 = Math.round(cx) - radius;
@@ -340,6 +344,7 @@ export function refinePlateCenter(gray, width, height, cx, cy, ringRadius = 14) 
 export class ZNCCTracker {
   constructor(options = {}) {
     this.patchRadius = options.patchRadius ?? 18;
+    this.effectivePatchRadius = this.patchRadius;
     this.searchRadius = options.searchRadius ?? 36;
     this.confidenceThreshold = options.confidenceThreshold ?? 0.58;
     this.reacquireThreshold = options.reacquireThreshold ?? 0.68;
@@ -351,18 +356,26 @@ export class ZNCCTracker {
     this.satellites = [];
     this.kalman = new Kalman2D();
     this.prevGray = null;
+    this.prevRoiMeta = null;
     this.plateRadiusHint = options.plateRadiusHint ?? null;
     this.lastX = null;
     this.lastY = null;
     this.lastValidX = null;
     this.lastValidY = null;
+    this.lastWinX = null;
+    this.lastWinY = null;
     this.velX = 0;
     this.velY = 0;
     this.lostStreak = 0;
     this.initialized = false;
     this.initError = null;
+    this.initRecovered = false;
     this.anchorX = null;
     this.anchorY = null;
+    this.anchorWinX = null;
+    this.anchorWinY = null;
+    this.anchorOffsetX = 0;
+    this.anchorOffsetY = 0;
   }
 
   init(gray, width, height, x, y, options = {}) {
@@ -371,15 +384,16 @@ export class ZNCCTracker {
     if (options.confidenceThreshold !== undefined) this.confidenceThreshold = options.confidenceThreshold;
     if (options.reacquireThreshold !== undefined) this.reacquireThreshold = options.reacquireThreshold;
     if (options.plateRadiusHint !== undefined) this.plateRadiusHint = options.plateRadiusHint;
-    this.satelliteRadius = Math.max(6, Math.round(this.patchRadius * 0.45));
 
     this.initialized = false;
     this.initError = null;
+    this.initRecovered = false;
     this.anchorTemplate = null;
     this.adaptiveTemplate = null;
     this.anchorRadial = null;
     this.satellites = [];
     this.prevGray = null;
+    this.prevRoiMeta = null;
     this.kalman.reset();
 
     if (!gray || !Number.isFinite(x) || !Number.isFinite(y) || width <= 0 || height <= 0) {
@@ -387,15 +401,29 @@ export class ZNCCTracker {
       return false;
     }
 
-    const r = this.patchRadius;
-    if (x < r || x > width - r - 1 || y < r || y > height - r - 1) {
+    // Strictly reject genuinely out-of-frame target points
+    if (x < 0 || x >= width || y < 0 || y >= height) {
       this.initError = 'flat_or_oob';
       return false;
     }
 
-    const cx = Math.round(x);
-    const cy = Math.round(y);
-    const patch = extractNormalizedPatch(gray, width, height, cx, cy, r);
+    // Boundary-clamped asymmetric anchor patch: supports points near image borders (e.g. X=636.68 / 640)
+    const effR = Math.max(6, Math.min(this.patchRadius, Math.floor((width - 2) / 2), Math.floor((height - 2) / 2)));
+    if (effR < 6 || width < effR * 2 + 2 || height < effR * 2 + 2) {
+      this.initError = 'flat_or_oob';
+      return false;
+    }
+    this.effectivePatchRadius = effR;
+    this.satelliteRadius = Math.max(6, Math.round(effR * 0.45));
+
+    const winCx = Number.isFinite(options._winCx)
+      ? Math.max(effR, Math.min(width - effR - 1, Math.round(options._winCx)))
+      : Math.max(effR, Math.min(width - effR - 1, Math.round(x)));
+    const winCy = Number.isFinite(options._winCy)
+      ? Math.max(effR, Math.min(height - effR - 1, Math.round(options._winCy)))
+      : Math.max(effR, Math.min(height - effR - 1, Math.round(y)));
+
+    const patch = extractNormalizedPatch(gray, width, height, winCx, winCy, effR);
     if (!patch || patch.flat || patch.std < 5.0) {
       this.initError = 'flat_or_oob';
       return false;
@@ -403,11 +431,10 @@ export class ZNCCTracker {
 
     this.anchorTemplate = patch;
     this.adaptiveTemplate = { ...patch, data: new Float32Array(patch.data) };
-    this.anchorRadial = extractRadialDescriptor(gray, width, height, cx, cy, r);
-    this.prevGray = new Float32Array(gray);
+    this.anchorRadial = extractRadialDescriptor(gray, width, height, winCx, winCy, effR);
 
     // 4 satellite sub-patches at diagonal offsets for occlusion & rotation backup
-    const off = Math.round(r * 0.65);
+    const off = Math.round(effR * 0.65);
     const offsets = [
       [-off, -off],
       [off, -off],
@@ -415,7 +442,7 @@ export class ZNCCTracker {
       [off, off],
     ];
     for (const [ox, oy] of offsets) {
-      const sat = extractNormalizedPatch(gray, width, height, cx + ox, cy + oy, this.satelliteRadius);
+      const sat = extractNormalizedPatch(gray, width, height, winCx + ox, winCy + oy, this.satelliteRadius);
       if (sat && !sat.flat) {
         this.satellites.push({ ox, oy, tmpl: sat });
       }
@@ -423,24 +450,110 @@ export class ZNCCTracker {
 
     this.anchorX = x;
     this.anchorY = y;
+    this.anchorWinX = winCx;
+    this.anchorWinY = winCy;
+    this.anchorOffsetX = x - winCx;
+    this.anchorOffsetY = y - winCy;
     this.resetToAnchor();
     this.prevGray = new Float32Array(gray);
+    this.prevRoiMeta = { roiX: 0, roiY: 0, roiW: width, roiH: height };
     this.initialized = true;
     return true;
+  }
+
+  /**
+   * Attempts standard boundary-clamped init; if the exact point is locally flat
+   * inside a textured frame, scans concentric offsets nearby for the highest-texture
+   * patch and preserves anchorOffset so reported coords still track the user's exact target.
+   */
+  initWithLocalRecovery(gray, width, height, x, y, options = {}) {
+    if (this.init(gray, width, height, x, y, options)) {
+      return true;
+    }
+    if (!gray || !Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x >= width || y < 0 || y >= height) {
+      return false;
+    }
+
+    // Check global frame variance first so genuinely blank frames still fail cleanly (T19)
+    let gSum = 0;
+    let gSq = 0;
+    let gCnt = 0;
+    const step = Math.max(4, Math.round(Math.min(width, height) / 32));
+    for (let sy = step; sy < height; sy += step) {
+      const row = sy * width;
+      for (let sx = step; sx < width; sx += step) {
+        const v = gray[row + sx];
+        gSum += v;
+        gSq += v * v;
+        gCnt++;
+      }
+    }
+    if (gCnt < 4) return false;
+    const gMean = gSum / gCnt;
+    const gStd = Math.sqrt(Math.max(0, gSq / gCnt - gMean * gMean));
+    if (gStd < 4.5) return false;
+
+    const effR = Math.max(6, Math.min(this.patchRadius, Math.floor((width - 2) / 2), Math.floor((height - 2) / 2)));
+    const maxRad = Math.min(32, this.searchRadius);
+    let bestStd = 6.9;
+    let bestCx = null;
+    let bestCy = null;
+
+    for (let rad = 6; rad <= maxRad; rad += 4) {
+      const samples = 12;
+      for (let k = 0; k < samples; k++) {
+        const a = (k * Math.PI * 2) / samples;
+        const cx = Math.max(effR, Math.min(width - effR - 1, Math.round(x + Math.cos(a) * rad)));
+        const cy = Math.max(effR, Math.min(height - effR - 1, Math.round(y + Math.sin(a) * rad)));
+        const p = extractNormalizedPatch(gray, width, height, cx, cy, effR);
+        if (p && !p.flat && p.std > bestStd) {
+          bestStd = p.std;
+          bestCx = cx;
+          bestCy = cy;
+        }
+      }
+    }
+
+    if (bestCx !== null && bestCy !== null) {
+      const ok = this.init(gray, width, height, x, y, { ...options, _winCx: bestCx, _winCy: bestCy });
+      if (ok) {
+        this.initRecovered = true;
+        return true;
+      }
+    }
+    return false;
   }
 
   resetToAnchor() {
     if (!this.anchorTemplate || this.anchorX === null || this.anchorY === null) return;
     this.adaptiveTemplate = { ...this.anchorTemplate, data: new Float32Array(this.anchorTemplate.data) };
-    this.kalman.init(this.anchorX, this.anchorY);
+    const winX = this.anchorWinX ?? this.anchorX;
+    const winY = this.anchorWinY ?? this.anchorY;
+    this.kalman.init(winX, winY);
     this.prevGray = null;
+    this.prevRoiMeta = null;
     this.lastX = this.anchorX;
     this.lastY = this.anchorY;
     this.lastValidX = this.anchorX;
     this.lastValidY = this.anchorY;
+    this.lastWinX = winX;
+    this.lastWinY = winY;
     this.velX = 0;
     this.velY = 0;
     this.lostStreak = 0;
+  }
+
+  getRecommendedROI(fullW, fullH) {
+    const r = this.effectivePatchRadius || this.patchRadius;
+    const sr = this.searchRadius;
+    const pad = sr + r + 10;
+    const cx = this.lastWinX ?? this.lastValidX ?? fullW / 2;
+    const cy = this.lastWinY ?? this.lastValidY ?? fullH / 2;
+    const roiX = Math.max(0, Math.floor(cx - pad));
+    const roiY = Math.max(0, Math.floor(cy - pad));
+    const roiX2 = Math.min(fullW, Math.ceil(cx + pad));
+    const roiY2 = Math.min(fullH, Math.ceil(cy + pad));
+    return { roiX, roiY, roiW: Math.max(r * 2 + 4, roiX2 - roiX), roiH: Math.max(r * 2 + 4, roiY2 - roiY) };
   }
 
   _scoreCandidate(gray, width, height, cx, cy, useAdaptive = true) {
@@ -453,7 +566,7 @@ export class ZNCCTracker {
       : anchorScore;
 
     const bestTmpl = Math.max(anchorScore, adaptiveScore);
-    const radial = extractRadialDescriptor(gray, width, height, cx, cy, this.patchRadius);
+    const radial = extractRadialDescriptor(gray, width, height, cx, cy, this.effectivePatchRadius);
     const radialScore = compareRadialDescriptors(this.anchorRadial, radial);
 
     // Use radial descriptor to protect against rotating plates (where raw ZNCC drops slightly)
@@ -481,134 +594,198 @@ export class ZNCCTracker {
     return sum / this.satellites.length;
   }
 
+  /**
+   * Fast sub-frame ROI tracking entry point. Avoids transferring/converting the entire 640×1138 frame
+   * when tracking is locked onto the barbell.
+   */
+  trackFrameROI(roiGray, roiX, roiY, roiW, roiH, fullW, fullH, frameIdx = 0) {
+    if (!this.initialized || !this.anchorTemplate) {
+      return { frameIdx, x: null, y: null, tracked: false, confidence: 0, status: 'uninitialized' };
+    }
+    return this._trackInternal(roiGray, roiW, roiH, roiX, roiY, fullW, fullH, frameIdx, true);
+  }
+
   trackFrame(gray, width, height, frameIdx = 0) {
     if (!this.initialized || !this.anchorTemplate) {
       return { frameIdx, x: null, y: null, tracked: false, confidence: 0, status: 'uninitialized' };
     }
+    return this._trackInternal(gray, width, height, 0, 0, width, height, frameIdx, false);
+  }
 
-    const r = this.patchRadius;
+  _trackInternal(gray, bufW, bufH, offX, offY, fullW, fullH, frameIdx, isSubRoi) {
+    const r = this.effectivePatchRadius || this.patchRadius;
     const isLost = this.lostStreak > 0;
 
-    // Kalman constant-velocity prediction (damped while lost to prevent drifting off target)
-    let predX = this.lastValidX ?? width / 2;
-    let predY = this.lastValidY ?? height / 2;
+    // Kalman constant-velocity prediction on template window center
+    let predWinX = this.lastWinX ?? (fullW / 2);
+    let predWinY = this.lastWinY ?? (fullH / 2);
     if (!isLost && this.kalman.initialized) {
       const kp = this.kalman.predict(1);
       if (kp && Number.isFinite(kp.x) && Number.isFinite(kp.y)) {
-        // Clamp prediction step relative to last valid position for stability
-        const dx = Math.max(-this.searchRadius * 0.75, Math.min(this.searchRadius * 0.75, kp.x - predX));
-        const dy = Math.max(-this.searchRadius * 0.75, Math.min(this.searchRadius * 0.75, kp.y - predY));
-        predX += dx;
-        predY += dy;
+        const dx = Math.max(-this.searchRadius * 0.75, Math.min(this.searchRadius * 0.75, kp.x - predWinX));
+        const dy = Math.max(-this.searchRadius * 0.75, Math.min(this.searchRadius * 0.75, kp.y - predWinY));
+        predWinX += dx;
+        predWinY += dy;
       }
     }
-    const baseX = Math.max(r, Math.min(width - r - 1, Math.round(predX)));
-    const baseY = Math.max(r, Math.min(height - r - 1, Math.round(predY)));
+    const localBaseX = Math.max(r, Math.min(bufW - r - 1, Math.round(predWinX - offX)));
+    const localBaseY = Math.max(r, Math.min(bufH - r - 1, Math.round(predWinY - offY)));
 
-    // Lightweight Lucas-Kanade optical flow proposal for fast motion / blur resilience
-    const lkProp = !isLost && this.prevGray && this.lastValidX !== null && this.lastValidY !== null
-      ? estimateLKFlow(this.prevGray, gray, width, height, this.lastValidX, this.lastValidY, Math.min(16, r), this.searchRadius)
-      : { valid: false, x: null, y: null };
-
-    const activeRadius = isLost
-      ? Math.min(Math.round(this.searchRadius * 2.2), Math.max(width, height))
-      : this.searchRadius;
-    const coarseStep = isLost ? 4 : 2;
+    // Lightweight Lucas-Kanade optical flow proposal (only when prevGray shares same coordinate layout)
+    let lkProp = { valid: false, x: null, y: null };
+    const prevMeta = this.prevRoiMeta;
+    if (!isLost && this.prevGray && prevMeta && this.lastWinX !== null && this.lastWinY !== null) {
+      const sameBuf = prevMeta.roiX === offX && prevMeta.roiY === offY && prevMeta.roiW === bufW && prevMeta.roiH === bufH;
+      if (sameBuf) {
+        lkProp = estimateLKFlow(
+          this.prevGray,
+          gray,
+          bufW,
+          bufH,
+          this.lastWinX - offX,
+          this.lastWinY - offY,
+          Math.min(16, r),
+          this.searchRadius
+        );
+      }
+    }
 
     let bestScore = -1;
     let bestAnchor = -1;
     let bestRadial = 0;
-    let bestX = baseX;
-    let bestY = baseY;
+    let bestX = localBaseX;
+    let bestY = localBaseY;
+    let fastAccepted = false;
+    let bestEval = null;
+    let finalX = localBaseX;
+    let finalY = localBaseY;
 
-    const minX = Math.max(r, baseX - activeRadius);
-    const maxX = Math.min(width - r - 1, baseX + activeRadius);
-    const minY = Math.max(r, baseY - activeRadius);
-    const maxY = Math.min(height - r - 1, baseY + activeRadius);
-
-    // Coarse search (while lost, strictly compare against ORIGINAL anchorTemplate!)
-    for (let y = minY; y <= maxY; y += coarseStep) {
-      for (let x = minX; x <= maxX; x += coarseStep) {
-        const res = scoreNormalizedPatch(gray, width, height, this.anchorTemplate, x, y);
-        const adapt = !isLost && this.adaptiveTemplate
-          ? scoreNormalizedPatch(gray, width, height, this.adaptiveTemplate, x, y)
-          : res;
-        const tmplMax = Math.max(res, adapt);
-        if (tmplMax > bestScore) {
-          bestScore = tmplMax;
-          bestAnchor = res;
-          bestX = x;
-          bestY = y;
+    // Fast LK short-circuit: when optical flow + local 3px polish locks strongly, skip full grid scan (~10x faster)
+    if (!isLost) {
+      const seedX = lkProp.valid
+        ? Math.max(r, Math.min(bufW - r - 1, Math.round(lkProp.x)))
+        : localBaseX;
+      const seedY = lkProp.valid
+        ? Math.max(r, Math.min(bufH - r - 1, Math.round(lkProp.y)))
+        : localBaseY;
+      let fastEval = this._scoreCandidate(gray, bufW, bufH, seedX, seedY, true);
+      let fx = seedX;
+      let fy = seedY;
+      if (fastEval.anchorScore >= 0.55) {
+        for (let dy = -3; dy <= 3; dy++) {
+          for (let dx = -3; dx <= 3; dx++) {
+            const cx = seedX + dx;
+            const cy = seedY + dy;
+            if (cx < r || cx >= bufW - r || cy < r || cy >= bufH - r) continue;
+            const ev = this._scoreCandidate(gray, bufW, bufH, cx, cy, true);
+            if (ev.combined > fastEval.combined) {
+              fastEval = ev;
+              fx = cx;
+              fy = cy;
+            }
+          }
         }
       }
-    }
-
-    // Evaluate LK optical flow proposal directly in case fast motion exceeded coarse grid
-    if (lkProp.valid) {
-      const lx = Math.max(r, Math.min(width - r - 1, Math.round(lkProp.x)));
-      const ly = Math.max(r, Math.min(height - r - 1, Math.round(lkProp.y)));
-      const lRes = scoreNormalizedPatch(gray, width, height, this.anchorTemplate, lx, ly);
-      const lAdapt = this.adaptiveTemplate
-        ? scoreNormalizedPatch(gray, width, height, this.adaptiveTemplate, lx, ly)
-        : lRes;
-      const lMax = Math.max(lRes, lAdapt);
-      if (lMax > bestScore) {
-        bestScore = lMax;
-        bestAnchor = lRes;
-        bestX = lx;
-        bestY = ly;
+      if (fastEval.anchorScore >= 0.80 && fastEval.combined >= Math.max(0.76, this.confidenceThreshold + 0.14)) {
+        bestEval = fastEval;
+        bestScore = Math.max(fastEval.anchorScore, fastEval.adaptiveScore);
+        bestAnchor = fastEval.anchorScore;
+        finalX = fx;
+        finalY = fy;
+        fastAccepted = true;
       }
     }
 
-    // Periodic full-frame coarse scan every 2 lost frames (step 6px) against ORIGINAL anchor only
-    if (isLost && this.lostStreak % 2 === 0 && bestScore < this.reacquireThreshold) {
-      const scanStep = 6;
-      for (let y = r; y < height - r; y += scanStep) {
-        for (let x = r; x < width - r; x += scanStep) {
-          const res = scoreNormalizedPatch(gray, width, height, this.anchorTemplate, x, y);
-          if (res > bestScore) {
-            bestScore = res;
+    if (!fastAccepted) {
+      const activeRadius = isLost
+        ? Math.min(Math.round(this.searchRadius * 2.2), Math.max(bufW, bufH))
+        : this.searchRadius;
+      const coarseStep = isLost ? 4 : 2;
+
+      const minX = Math.max(r, localBaseX - activeRadius);
+      const maxX = Math.min(bufW - r - 1, localBaseX + activeRadius);
+      const minY = Math.max(r, localBaseY - activeRadius);
+      const maxY = Math.min(bufH - r - 1, localBaseY + activeRadius);
+
+      for (let y = minY; y <= maxY; y += coarseStep) {
+        for (let x = minX; x <= maxX; x += coarseStep) {
+          const res = scoreNormalizedPatch(gray, bufW, bufH, this.anchorTemplate, x, y);
+          const adapt = !isLost && this.adaptiveTemplate
+            ? scoreNormalizedPatch(gray, bufW, bufH, this.adaptiveTemplate, x, y)
+            : res;
+          const tmplMax = Math.max(res, adapt);
+          if (tmplMax > bestScore) {
+            bestScore = tmplMax;
             bestAnchor = res;
             bestX = x;
             bestY = y;
           }
         }
       }
-    }
 
-    // Fine 1px refinement around best coarse location (and around LK proposal when close/strong)
-    const refX = bestX;
-    const refY = bestY;
-    const refineRad = isLost ? 4 : 2;
-    let bestEval = this._scoreCandidate(gray, width, height, refX, refY, !isLost);
-    let finalX = refX;
-    let finalY = refY;
+      if (lkProp.valid) {
+        const lx = Math.max(r, Math.min(bufW - r - 1, Math.round(lkProp.x)));
+        const ly = Math.max(r, Math.min(bufH - r - 1, Math.round(lkProp.y)));
+        const lRes = scoreNormalizedPatch(gray, bufW, bufH, this.anchorTemplate, lx, ly);
+        const lAdapt = this.adaptiveTemplate
+          ? scoreNormalizedPatch(gray, bufW, bufH, this.adaptiveTemplate, lx, ly)
+          : lRes;
+        const lMax = Math.max(lRes, lAdapt);
+        if (lMax > bestScore) {
+          bestScore = lMax;
+          bestAnchor = lRes;
+          bestX = lx;
+          bestY = ly;
+        }
+      }
 
-    for (let dy = -refineRad; dy <= refineRad; dy++) {
-      for (let dx = -refineRad; dx <= refineRad; dx++) {
-        const cx = refX + dx;
-        const cy = refY + dy;
-        if (cx < r || cx >= width - r || cy < r || cy >= height - r) continue;
-        const ev = this._scoreCandidate(gray, width, height, cx, cy, !isLost);
-        if (ev.combined > bestEval.combined) {
-          bestEval = ev;
-          finalX = cx;
-          finalY = cy;
+      // Periodic full-frame coarse scan every 2 lost frames against ORIGINAL anchor only
+      if (isLost && !isSubRoi && this.lostStreak % 2 === 0 && bestScore < this.reacquireThreshold) {
+        const scanStep = 6;
+        for (let y = r; y < bufH - r; y += scanStep) {
+          for (let x = r; x < bufW - r; x += scanStep) {
+            const res = scoreNormalizedPatch(gray, bufW, bufH, this.anchorTemplate, x, y);
+            if (res > bestScore) {
+              bestScore = res;
+              bestAnchor = res;
+              bestX = x;
+              bestY = y;
+            }
+          }
+        }
+      }
+
+      const refX = bestX;
+      const refY = bestY;
+      const refineRad = isLost ? 4 : 2;
+      bestEval = this._scoreCandidate(gray, bufW, bufH, refX, refY, !isLost);
+      finalX = refX;
+      finalY = refY;
+
+      for (let dy = -refineRad; dy <= refineRad; dy++) {
+        for (let dx = -refineRad; dx <= refineRad; dx++) {
+          const cx = refX + dx;
+          const cy = refY + dy;
+          if (cx < r || cx >= bufW - r || cy < r || cy >= bufH - r) continue;
+          const ev = this._scoreCandidate(gray, bufW, bufH, cx, cy, !isLost);
+          if (ev.combined > bestEval.combined) {
+            bestEval = ev;
+            finalX = cx;
+            finalY = cy;
+          }
         }
       }
     }
 
     bestAnchor = bestEval.anchorScore;
     bestRadial = bestEval.radialScore;
-    const satScore = this._satelliteConsensus(gray, width, height, finalX, finalY);
+    const satScore = this._satelliteConsensus(gray, bufW, bufH, finalX, finalY);
 
-    // Combine final confidence (satellite consensus adds partial-occlusion resilience)
     let confidence = bestEval.combined;
     if (satScore !== null && !isLost && bestAnchor >= 0.42 && satScore > bestEval.combined) {
       confidence = 0.78 * bestEval.combined + 0.22 * satScore;
     }
 
-    // Distinguish target from wrong object when anchor disagrees sharply
     const requiredThreshold = isLost ? this.reacquireThreshold : this.confidenceThreshold;
     const passesAnchorCheck = isLost ? bestAnchor >= Math.max(0.55, this.reacquireThreshold - 0.12) : bestAnchor >= 0.36;
 
@@ -637,41 +814,49 @@ export class ZNCCTracker {
       ? this.adaptiveTemplate
       : this.anchorTemplate;
     const refCenterScore = Math.max(bestEval.anchorScore, bestEval.adaptiveScore);
-    const { ox, oy } = subPixelOffset(gray, width, height, refTmpl, finalX, finalY, refCenterScore);
-    let subX = finalX + ox;
-    let subY = finalY + oy;
+    const { ox, oy } = subPixelOffset(gray, bufW, bufH, refTmpl, finalX, finalY, refCenterScore);
+    let subWinX = finalX + ox;
+    let subWinY = finalY + oy;
 
-    // Bounded radial-symmetry plate center refinement (<= 2.0px) when anchor match is strong
-    if (bestAnchor >= 0.72 && bestRadial >= 0.78) {
-      const sym = refinePlateCenter(gray, width, height, subX, subY, this.plateRadiusHint || r);
+    // Bounded radial-symmetry plate center refinement (<= 2.0px) when anchor match is strong & centered
+    if (bestAnchor >= 0.72 && bestRadial >= 0.78 && Math.abs(this.anchorOffsetX) < 1 && Math.abs(this.anchorOffsetY) < 1) {
+      const sym = refinePlateCenter(gray, bufW, bufH, subWinX, subWinY, this.plateRadiusHint || r);
       if (sym.shifted > 0 && sym.shifted <= 2.01) {
-        const symScore = scoreNormalizedPatch(gray, width, height, this.anchorTemplate, Math.round(sym.x), Math.round(sym.y));
+        const symScore = scoreNormalizedPatch(gray, bufW, bufH, this.anchorTemplate, Math.round(sym.x), Math.round(sym.y));
         if (symScore >= bestAnchor - 0.04) {
-          subX = sym.x;
-          subY = sym.y;
+          subWinX = sym.x;
+          subWinY = sym.y;
         }
       }
     }
 
-    // Update Kalman + legacy velocity tracker
-    if (!isLost && this.lastValidX !== null && this.lastValidY !== null) {
-      this.velX = 0.55 * this.velX + 0.45 * (subX - this.lastValidX);
-      this.velY = 0.55 * this.velY + 0.45 * (subY - this.lastValidY);
+    const globalWinX = subWinX + offX;
+    const globalWinY = subWinY + offY;
+    const reportX = Math.max(0, Math.min(fullW - 1, globalWinX + this.anchorOffsetX));
+    const reportY = Math.max(0, Math.min(fullH - 1, globalWinY + this.anchorOffsetY));
+
+    // Update Kalman + legacy velocity tracker on window center
+    if (!isLost && this.lastWinX !== null && this.lastWinY !== null) {
+      this.velX = 0.55 * this.velX + 0.45 * (globalWinX - this.lastWinX);
+      this.velY = 0.55 * this.velY + 0.45 * (globalWinY - this.lastWinY);
       const rScale = confidence >= 0.85 ? 0.6 : confidence >= 0.72 ? 1.0 : 2.2;
-      this.kalman.update(subX, subY, rScale);
+      this.kalman.update(globalWinX, globalWinY, rScale);
     } else {
       this.velX = 0;
       this.velY = 0;
-      this.kalman.init(subX, subY);
+      this.kalman.init(globalWinX, globalWinY);
     }
 
     const status = isLost ? 'reacquired' : 'tracked';
     this.lostStreak = 0;
-    this.lastX = subX;
-    this.lastY = subY;
-    this.lastValidX = subX;
-    this.lastValidY = subY;
+    this.lastWinX = globalWinX;
+    this.lastWinY = globalWinY;
+    this.lastX = reportX;
+    this.lastY = reportY;
+    this.lastValidX = reportX;
+    this.lastValidY = reportY;
     this.prevGray = new Float32Array(gray);
+    this.prevRoiMeta = { roiX: offX, roiY: offY, roiW: bufW, roiH: bufH };
 
     // Conservative adaptive template blend (only on strong anchor + radial agreement)
     if (
@@ -680,7 +865,7 @@ export class ZNCCTracker {
       bestAnchor >= 0.72 &&
       bestRadial >= 0.78
     ) {
-      const currPatch = extractNormalizedPatch(gray, width, height, Math.round(subX), Math.round(subY), this.patchRadius);
+      const currPatch = extractNormalizedPatch(gray, bufW, bufH, Math.round(subWinX), Math.round(subWinY), r);
       if (currPatch && !currPatch.flat) {
         const alpha = 0.08;
         const aData = this.adaptiveTemplate.data;
@@ -699,13 +884,15 @@ export class ZNCCTracker {
 
     return {
       frameIdx,
-      x: subX,
-      y: subY,
+      x: reportX,
+      y: reportY,
       tracked: true,
       confidence: Math.max(0, Math.min(1, confidence)),
       anchorScore: Math.max(0, bestAnchor),
       radialScore: bestRadial,
       usedLK: Boolean(lkProp.valid),
+      usedFastPath: fastAccepted,
+      usedROI: Boolean(isSubRoi),
       status,
     };
   }

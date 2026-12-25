@@ -163,6 +163,8 @@ const state = {
   analyzeSignal: { cancelled: false },
   analyzePct: 0,
   analyzeMessage: '',
+  trackingCache: new Map(),
+  trackingCacheHits: 0,
 
   rawFrames: null,
   manualBoundaries: null,
@@ -424,13 +426,18 @@ function buildAppShell() {
               <div class="mode-precision-note" id="modePrecisionNote"></div>
               <button type="button" class="video-rec-banner" id="videoRecBanner" style="display:none;"></button>
 
-              <!-- Analysis Mode (Fast Preview vs Precision) & Auto-Save -->
+              <!-- Analysis Mode (Fast Preview / Standard / Precision) & Auto-Save -->
               <div class="analyze-mode-row">
                 <div class="seg-toggle" role="group" aria-label="분석 모드 선택">
-                  <button type="button" class="seg-btn" id="btnModePreview" data-amode="preview">빠른 미리보기</button>
+                  <button type="button" class="seg-btn" id="btnModePreview" data-amode="preview">빠른 분석</button>
+                  <button type="button" class="seg-btn" id="btnModeStandard" data-amode="standard">표준</button>
                   <button type="button" class="seg-btn active" id="btnModePrecision" data-amode="precision">정밀 분석</button>
                 </div>
                 <button type="button" class="btn btn-sm active" id="btnToggleAutoSave" style="height:30px; font-size:11px;">자동 저장 ON</button>
+              </div>
+              <div class="machine-rail-row" id="machineRailRow" style="display:none; align-items:center; justify-content:space-between; gap:6px; margin-top:4px; padding:5px 8px; border-radius:8px; background:var(--bg-elevated); border:1px solid var(--border); font-size:11px;">
+                <span id="lblMachineRailStatus" style="color:var(--sky);">레일축: 분석 시 자동 감지</span>
+                <button type="button" class="btn btn-sm btn-sky" id="btnModeRailQuick" style="min-height:26px; padding:2px 8px; font-size:11px;">수동 A→B 지정</button>
               </div>
 
               <div id="analysisErrorBanner" class="analysis-error-banner" style="display:none;" role="alert"></div>
@@ -863,7 +870,11 @@ function updateQuickKPIs() {
   setHtml('qkMean', vbt?.meanConcentricVel !== null && vbt?.meanConcentricVel !== undefined ? vbt.meanConcentricVel.toFixed(2) : null, 'm/s');
   setHtml('qkPeak', vbt?.peakConcentricVel !== null && vbt?.peakConcentricVel !== undefined ? vbt.peakConcentricVel.toFixed(2) : null, 'm/s');
   setHtml('qkRom', vbt?.meanRomCm !== null && vbt?.meanRomCm !== undefined ? vbt.meanRomCm.toFixed(1) : null, 'cm');
-  setHtml('qkReps', vbt ? String(vbt.validReps ?? vbt.totalReps ?? '—') : null, '회');
+  const isCalib = Boolean(state.analysis?.calibration?.calibrated);
+  const shownReps = vbt
+    ? (vbt.validReps > 0 ? vbt.validReps : (!isCalib && vbt.totalReps > 0 ? vbt.totalReps : (vbt.validReps ?? vbt.totalReps ?? '—')))
+    : null;
+  setHtml('qkReps', shownReps !== null ? String(shownReps) : null, '회');
   setHtml('qkLoss', vbt?.velocityLossPct !== null && vbt?.velocityLossPct !== undefined ? vbt.velocityLossPct.toFixed(1) : null, '%');
   // 수평편차 (cm) — falls back strictly to "—" when uncalibrated
   setHtml('qkErr', bp?.maxHorizontalDevCm !== null && bp?.maxHorizontalDevCm !== undefined ? bp.maxHorizontalDevCm.toFixed(1) : null, 'cm');
@@ -878,13 +889,40 @@ function updateQuickKPIs() {
       const fps = state.analysis.analysisFps ?? state.fps;
       const w = state.analysis.width ?? state.analysisWidth;
       const sec = Number.isFinite(state.analysis.analysisElapsedSec) ? ` · ${state.analysis.analysisElapsedSec.toFixed(1)}s` : '';
+      const dec = state.lastAnalysisMeta?.benchTiming?.decoderType === 'webcodecs' ? ' · 고속디코드' : '';
       if (m === 'preview') {
         note.className = 'mode-precision-note show warn';
-        note.textContent = `⚡ 빠른 미리보기 (${fps}fps · ${w}px${sec}) — 참고용 · 정밀 측정은 정밀 분석 권장`;
+        note.textContent = `⚡ 빠른 미리보기 (${fps}fps · ${w}px${sec}${dec}) — 참고용 · 정밀 측정은 정밀 분석 권장`;
+      } else if (m === 'standard') {
+        note.className = 'mode-precision-note show';
+        note.textContent = `⚖ 표준 분석 (${fps}fps · ${w}px${sec}${dec})`;
       } else {
         note.className = 'mode-precision-note show';
-        note.textContent = `🎯 정밀 분석 (${fps}fps · ${w}px${sec})`;
+        note.textContent = `🎯 정밀 분석 (${fps}fps · ${w}px${sec}${dec})`;
       }
+    }
+  }
+
+  const railRow = document.getElementById('machineRailRow');
+  const railLbl = document.getElementById('lblMachineRailStatus');
+  if (railRow && railLbl) {
+    const exCfg = getExerciseProfile(state.exerciseId);
+    if (exCfg.requiresRailAxis) {
+      railRow.style.display = 'flex';
+      if (state.railAxis?.pA && state.railAxis?.pB) {
+        const deg = Math.abs((Math.atan2(-(state.railAxis.pB.y - state.railAxis.pA.y), Math.abs(state.railAxis.pB.x - state.railAxis.pA.x)) * 180) / Math.PI);
+        railLbl.textContent = `레일축: 수동 지정 (${deg.toFixed(0)}°)`;
+        railLbl.style.color = 'var(--green)';
+      } else if (state.analysis?.railAxisAutoDetected && state.analysis?.railAxis) {
+        const aa = state.analysis.railAxis;
+        railLbl.textContent = `자동 레일축 ${aa.angleDeg.toFixed(0)}° 감지 (직선도 ${Math.round((aa.linearity || 0) * 100)}%)`;
+        railLbl.style.color = 'var(--green)';
+      } else {
+        railLbl.textContent = '레일축: 분석 시 자동 감지 (수동 지정 가능)';
+        railLbl.style.color = 'var(--sky)';
+      }
+    } else {
+      railRow.style.display = 'none';
     }
   }
 
@@ -1110,6 +1148,7 @@ function recomputeAnalysis() {
     personalProfile: state.personalProfile,
     stabilizationEnabled: state.stabilizationEnabled,
     railAxis: state.railAxis,
+    autoDetectRailAxis: true,
     timingQuality: state.timingQuality || 'exact',
     isDemoVideo: state.isDemoVideo,
     subjective: state.subjective,
@@ -1196,6 +1235,7 @@ async function applyLoadedVideo(candidateVideo, nextUrl, fileOrBlob, name, meta 
   state.isDemoVideo = Boolean(meta.isDemo);
   state.videoUrl = nextUrl;
   state.pixelAccessStatus = pixelStatus;
+  state.trackingCache.clear();
   state.rotationDeg = 0;
   state.plateCandidates = [];
   state.calPoints = [];
@@ -1432,7 +1472,44 @@ async function runAnalysis() {
   renderErrorBanner(null);
   const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const videoIdAtStart = state.videoId;
-  const isPreview = state.analysisMode === 'preview';
+  const mode = state.analysisMode || 'precision';
+  const isPreview = mode === 'preview';
+  const isStandard = mode === 'standard';
+  const modeLabelKo = isPreview ? '빠른 분석' : (isStandard ? '표준 분석' : '정밀 분석');
+
+  // Tracking result cache key (avoids redundant re-tracking when video/crop/target/mode unchanged)
+  const tpKey = state.targetPoint
+    ? `${Math.round((state.targetPoint.u ?? (state.targetPoint.x / Math.max(1, state.analysisWidth))) * 1000)}_${Math.round((state.targetPoint.v ?? (state.targetPoint.y / Math.max(1, state.analysisHeight))) * 1000)}_${Math.round((state.targetPoint.timeSec ?? 0) * 10)}`
+    : 'none';
+  const effPoseEnabled = isPreview ? false : Boolean(state.poseAIEnabled);
+  const cacheKey = `${state.videoId}|${state.rotationDeg}|${state.trimStart}|${state.trimEnd ?? 'end'}|${mode}|${tpKey}|p:${effPoseEnabled ? 1 : 0}|s:${state.stabilizationEnabled ? 1 : 0}`;
+  const cached = state.trackingCache.get(cacheKey);
+  if (cached && Array.isArray(cached.frames) && cached.frames.length > 0 && !cached.initFailed) {
+    state.trackingCacheHits++;
+    state.rawFrames = cached.frames;
+    state.analysisWidth = cached.width;
+    state.analysisHeight = cached.height;
+    state.timingQuality = cached.timingQuality || 'exact';
+    state.lastAnalysisMeta = {
+      mode,
+      fps: cached.fps,
+      elapsedSec: 0,
+      cacheHit: true,
+      benchTiming: { ...(cached.benchTiming || {}), cacheHit: true },
+    };
+    recomputeAnalysis();
+    const progWrapC = document.getElementById('progressWrap');
+    const progMsgC = document.getElementById('progressMsg');
+    const progPctC = document.getElementById('progressPct');
+    const progFillC = document.getElementById('progressFill');
+    if (progWrapC) progWrapC.style.display = 'block';
+    if (progFillC) progFillC.style.width = '100%';
+    if (progPctC) progPctC.textContent = '100%';
+    if (progMsgC) progMsgC.textContent = `분석 완료 · ${cached.frames.length}프레임 · 캐시 즉시 재사용 (${modeLabelKo})`;
+    showToast('캐시된 추적 결과를 즉시 불러왔습니다.');
+    return;
+  }
+
   state.activeJobId = jobId;
   state.analyzing = true;
   state.lastAnalyzeError = null;
@@ -1453,15 +1530,18 @@ async function runAnalysis() {
   progPct.textContent = '0%';
   progMsg.textContent = '영상 픽셀 접근 검사 중…';
   btnAnalyze.disabled = true;
-  btnAnalyze.textContent = isPreview ? '빠른 분석 중…' : '정밀 분석 중…';
+  btnAnalyze.textContent = `${modeLabelKo} 중…`;
   if (btnReanalyze) btnReanalyze.disabled = true;
   btnStop.style.display = 'inline-flex';
   btnStop.disabled = false;
   updateStatusBadges();
 
-  const runFps = isPreview ? Math.min(12, state.fps || 24) : (state.fps || 24);
-  const runMaxW = isPreview ? 480 : 640;
-  const runStride = isPreview ? 3 : (runFps >= 20 ? 2 : 1);
+  const srcFps = state.sourceTimeline?.avgFps || state.fps || 24;
+  const runFps = isPreview
+    ? Math.min(12, Math.max(10, Math.round(srcFps)))
+    : (isStandard ? Math.min(20, Math.max(12, Math.round(srcFps))) : Math.min(24, Math.max(15, Math.round(srcFps))));
+  const runMaxW = isPreview ? 480 : (isStandard ? 540 : 640);
+  const runStride = isPreview ? 4 : (isStandard ? 4 : (runFps >= 20 ? 2 : 1));
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   const exCfg = getExerciseProfile(state.exerciseId);
@@ -1480,12 +1560,33 @@ async function runAnalysis() {
       patchRadius: state.patchRadius,
       searchRadius: state.searchRadius,
       enableStabilization: state.stabilizationEnabled,
-      enablePoseAI: state.poseAIEnabled,
+      enablePoseAI: effPoseEnabled,
       poseEngine,
       sideMode: state.sideMode,
       preferUpper: exCfg.bodyRegion === 'upper',
+      bodyRegion: exCfg.bodyRegion,
       plateRadiusPx,
       sourceType: state.videoSourceType,
+      sourceFile: state.videoFile,
+      progressive: effPoseEnabled,
+      onBarbellReady: (p1) => {
+        if (state.activeJobId !== jobId || state.videoId !== videoIdAtStart) return;
+        if (!p1.frames || p1.frames.length === 0 || p1.initFailed) return;
+        // Phase 1 progressive render: immediately display BarPath, Reps, ROM, Velocity & Next-Set Recommendation!
+        state.rawFrames = p1.frames;
+        state.analysisWidth = p1.width;
+        state.analysisHeight = p1.height;
+        state.timingQuality = p1.timingQuality || 'exact';
+        state.lastAnalysisMeta = {
+          mode,
+          fps: runFps,
+          elapsedSec: Math.round((p1.barbellMs / 1000) * 100) / 100,
+          progressivePhase: 'barbell_ready',
+          benchTiming: { decoderType: p1.decoderType, barbellMs: Math.round(p1.barbellMs) },
+        };
+        recomputeAnalysis();
+        progMsg.textContent = `바벨 분석 완료 (${(p1.barbellMs / 1000).toFixed(1)}초) · 관절 AI 보강 중…`;
+      },
       recoveryAttempted,
       signal: state.analyzeSignal,
       onProgress: ({ pct, message }) => {
@@ -1624,14 +1725,34 @@ async function runAnalysis() {
   state.manualBoundaries = null;
   state.manualPoseOverrides = {};
   state.lastAnalysisMeta = {
-    mode: isPreview ? 'preview' : 'precision',
+    mode,
     fps: runFps,
     elapsedSec: Math.round(elapsedSec * 100) / 100,
+    cacheHit: false,
+    benchTiming: res.benchTiming || null,
+    initRecovered: Boolean(res.initRecovered),
+    earlyStopped: Boolean(res.earlyStopped),
   };
+  if (!res.initFailed && res.frames?.length > 0) {
+    // Keep cache bounded to at most 6 entries
+    if (state.trackingCache.size >= 6) {
+      const oldestKey = state.trackingCache.keys().next().value;
+      state.trackingCache.delete(oldestKey);
+    }
+    state.trackingCache.set(cacheKey, {
+      frames: res.frames,
+      width: res.width,
+      height: res.height,
+      fps: runFps,
+      timingQuality: state.timingQuality,
+      initFailed: false,
+      benchTiming: res.benchTiming || null,
+    });
+  }
 
   state.poseStatusInfo = poseEngine.getStatusInfo();
   if (lblPose) {
-    if (!state.poseAIEnabled) lblPose.textContent = '관절 AI 꺼짐';
+    if (!effPoseEnabled) lblPose.textContent = isPreview ? '빠른 분석 (관절 생략)' : '관절 AI 꺼짐';
     else lblPose.textContent = state.poseStatusInfo.statusLabelKo;
   }
 
@@ -1643,10 +1764,11 @@ async function runAnalysis() {
   drawCurrentFrame();
 
   if (!res.initFailed) {
-    const modeKo = isPreview ? '빠른 미리보기' : '정밀 분석';
+    const modeKo = isPreview ? '빠른 미리보기' : (isStandard ? '표준 분석' : '정밀 분석');
+    const decTag = res.benchTiming?.decoderType === 'webcodecs' ? ' · WebCodecs' : '';
     progFill.style.width = '100%';
     progPct.textContent = '100%';
-    progMsg.textContent = `분석 완료 · ${res.frames.length}프레임 · ${elapsedSec.toFixed(1)}초 (${modeKo})`;
+    progMsg.textContent = `분석 완료 · ${res.frames.length}프레임 · ${elapsedSec.toFixed(1)}초 (${modeKo}${decTag})`;
   }
 
   // Auto-save strictly for REAL (non-demo) videos when enabled & valid
@@ -1696,7 +1818,12 @@ async function runAnalysis() {
     savedNote = ' · 데모(저장 제외)';
   }
 
-  showToast(`완료: 반복 ${state.analysis.vbt.summary.validReps ?? state.analysis.vbt.summary.totalReps}회 · 추적 손실 ${state.analysis.lostSummary.lostFrameCount}프레임${savedNote}`);
+  const toastVbt = state.analysis.vbt.summary;
+  const toastCalib = Boolean(state.analysis.calibration?.calibrated);
+  const toastReps = toastVbt.validReps > 0
+    ? `${toastVbt.validReps}회`
+    : (!toastCalib && toastVbt.totalReps > 0 ? `${toastVbt.totalReps}회(미보정)` : `${toastVbt.validReps ?? toastVbt.totalReps}회`);
+  showToast(`완료: 반복 ${toastReps} · 추적 손실 ${state.analysis.lostSummary.lostFrameCount}프레임${savedNote}`);
 }
 
 function setToolMode(mode) {
@@ -2436,6 +2563,11 @@ function bindUIEvents() {
     setToolMode('rail_axis');
     showToast('레일 시작점(A)을 터치한 뒤 밀기 방향 끝점(B)을 터치하세요.');
   });
+  document.getElementById('btnModeRailQuick')?.addEventListener('click', () => {
+    state.railPoints = [];
+    setToolMode('rail_axis');
+    showToast('레일 시작점(A)을 터치한 뒤 밀기 방향 끝점(B)을 터치하세요.');
+  });
   document.getElementById('btnModeRailCal').addEventListener('click', () => {
     if (!state.railAxis?.pA || !state.railAxis?.pB) {
       state.railPoints = [];
@@ -2915,6 +3047,28 @@ function bindUIEvents() {
     getLastMeta: () => state.lastExportMeta,
     getSourceTimeline: () => state.sourceTimeline,
     getPlaybackRate: () => state.playbackRate,
+    getLastAnalysisBench: () => state.lastAnalysisMeta,
+    getCacheHits: () => state.trackingCacheHits,
+    getAnalysisSummary: () => (state.analysis ? {
+      exerciseId: state.analysis.exerciseId,
+      width: state.analysis.width,
+      height: state.analysis.height,
+      totalFrames: state.analysis.frames?.length || 0,
+      trackedFrames: state.analysis.frames?.filter((f) => f.tracked).length || 0,
+      railAxis: state.analysis.railAxis || null,
+      railAxisAutoDetected: Boolean(state.analysis.railAxisAutoDetected),
+      vbt: state.analysis.vbt?.summary || null,
+      barpath: state.analysis.barpath?.overall || null,
+      poseSummary: state.analysis.poseSummary || null,
+    } : null),
+    getRawFramesSample: () => (state.analysis?.frames || []).map((f) => ({
+      i: f.frameIdx,
+      t: f.time,
+      tracked: f.tracked,
+      x: f.rawX,
+      y: f.rawY,
+      status: f.status,
+    })),
     cancel: cancelExport,
     run: async (mode = 'analyzed', opts = {}) => {
       const res = await runVideoExport(mode, { ...opts, autoDownload: false });
