@@ -7,7 +7,8 @@
 
 import { getExerciseProfile } from '../engines/exerciseProfiles.js';
 import { escapeHtml, fmtPct, fmtVel } from '../utils/format.js';
-import { renderLVScatterSVG } from './charts.js';
+import { renderLVScatterSVG, renderTrendChartSVG } from './charts.js';
+import { calculatePlateLoading } from '../engines/plateCalculator.js';
 
 export function renderAITab(container, state, callbacks = {}) {
   const { onUpdateSubjective } = callbacks;
@@ -165,6 +166,18 @@ export function renderAITab(container, state, callbacks = {}) {
       </div>
     ` : '';
 
+    const recPlate = ex.supportsLoadRecommendation && Number.isFinite(rec.recommendedLoadKg) && rec.recommendedLoadKg > 0 && rec.action !== 'stop'
+      ? calculatePlateLoading(rec.recommendedLoadKg, { barKg: state.plateBarKg ?? 20 })
+      : null;
+    const recPlateHtml = recPlate?.valid && recPlate.perSidePlates.length > 0 ? `
+      <div style="margin:6px 0 8px; padding:7px 9px; border-radius:8px; background:var(--bg-elevated); border:1px solid var(--border); font-size:11.5px;">
+        <div style="color:var(--muted); margin-bottom:4px;">추천 중량 편측 구성 (${escapeHtml(recPlate.summaryTextKo)})</div>
+        <div class="plate-badge-row">
+          ${recPlate.perSidePlates.map((p) => `<span class="plate-chip" style="background:${p.color.bg}; color:${p.color.fg};">${p.kg}kg×${p.count}</span>`).join('')}
+        </div>
+      </div>
+    ` : '';
+
     recHero = `
       <div class="ai-hero">
         <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
@@ -182,6 +195,7 @@ export function renderAITab(container, state, callbacks = {}) {
         </div>
         ${rec.expectedVelRange ? `<div style="font-size:12px; color:var(--sky); margin-bottom:4px;">예상 첫 반복 속도: <strong>${rec.expectedVelRange.mean.toFixed(2)} m/s</strong> (${rec.expectedVelRange.low.toFixed(2)}~${rec.expectedVelRange.high.toFixed(2)} m/s)</div>` : ''}
         <p style="margin:4px 0 8px; color:var(--text-secondary); font-size:13px;">${escapeHtml(rec.summaryKo)}</p>
+        ${recPlateHtml}
         ${altHtml}
         ${setSummaryHtml}
 
@@ -285,6 +299,38 @@ export function renderAITab(container, state, callbacks = {}) {
       </div>
     </div>
 
+    ${(profile?.e1rmHistory?.length >= 2 || profile?.recurringStickingJoint || analysis?.vbt?.summary?.romRetentionPct !== null) ? `
+      <div class="card" style="margin-top:12px;" id="aiPersonalInsightsCard">
+        <div class="card-header">
+          <h3 class="card-title">개인화 수행 인사이트</h3>
+          <span class="badge badge-sky">${escapeHtml(ex.nameKo)}</span>
+        </div>
+        <div class="insight-list" style="margin-bottom:${profile?.e1rmHistory?.length >= 2 ? '8px' : '0'};">
+          <div class="insight-row">
+            <div><strong>동일 중량 속도 변화</strong><small>이전 대비 같은 중량 수행 능력 추세</small></div>
+            <span class="badge ${trend ? (trend.deltaVel >= 0 ? 'badge-green' : 'badge-yellow') : 'badge-gray'}">
+              ${trend ? `${trend.loadKg}kg ${trend.deltaVel >= 0 ? '+' : ''}${trend.deltaVel.toFixed(2)} m/s` : '기록 축적 중'}
+            </span>
+          </div>
+          <div class="insight-row">
+            <div><strong>반복 스티킹 구간·관절각</strong><small>고중량 세트 반복 발생 위치</small></div>
+            <span class="badge ${profile?.recurringStickingJoint ? 'badge-red' : 'badge-gray'}">
+              ${profile?.recurringStickingJoint
+                ? `ROM ${Math.round(profile.recurringStickingJoint.avgRomPct)}%${ex.bodyRegion === 'upper' && profile.recurringStickingJoint.avgElbowDeg !== null ? ` · 팔꿈치 ${Math.round(profile.recurringStickingJoint.avgElbowDeg)}°` : (profile.recurringStickingJoint.avgKneeDeg !== null ? ` · 무릎 ${Math.round(profile.recurringStickingJoint.avgKneeDeg)}°` : '')}`
+                : '데이터 없음'}
+            </span>
+          </div>
+          <div class="insight-row">
+            <div><strong>세트 후반 ROM 유지율</strong><small>마지막 반복 ROM ÷ 첫 반복 ROM</small></div>
+            <span class="badge ${Number.isFinite(analysis?.vbt?.summary?.romRetentionPct) ? (analysis.vbt.summary.romRetentionPct >= 95 ? 'badge-green' : 'badge-yellow') : 'badge-gray'}">
+              ${fmtPct(analysis?.vbt?.summary?.romRetentionPct)}
+            </span>
+          </div>
+        </div>
+        ${profile?.e1rmHistory?.length >= 2 ? `<div class="chart-box" id="aiE1rmTrendBox"></div>` : ''}
+      </div>
+    ` : ''}
+
     ${profile?.avgVelocityByLoad?.length ? `
       <div class="card" style="margin-top:12px;">
         <div class="card-header"><h3 class="card-title">중량별 개인 평균속도 테이블</h3></div>
@@ -303,6 +349,13 @@ export function renderAITab(container, state, callbacks = {}) {
   `;
 
   renderLVScatterSVG(container.querySelector('#lvScatterBox'), profile?.lvProfile);
+  if (profile?.e1rmHistory?.length >= 2) {
+    renderTrendChartSVG(
+      container.querySelector('#aiE1rmTrendBox'),
+      profile.e1rmHistory.map((p) => ({ label: p.date.slice(5), y: p.e1rm })),
+      { label: '추정 e1RM 변화', unit: 'kg', color: '#38bdf8' }
+    );
+  }
 
   // Wire interactive LVP load prediction slider
   const lvpRng = container.querySelector('#rngLvpLoad');

@@ -13,6 +13,8 @@ import { analyzeStickingPoints } from './stickingPoint.js';
 import { summarizeLostSegments } from './tracker.js';
 import { recommendNextSet } from './recommender.js';
 import { evaluateLearningEligibility } from './personalLearning.js';
+import { comparePoseToBaseline, extractRepPoseProfiles } from './poseBaseline.js';
+import { computePerformanceScores } from './performanceScore.js';
 
 function clonePose(pose) {
   if (!pose) return null;
@@ -198,8 +200,12 @@ export function runPostProcessing(rawFrames, options = {}) {
     frames[i].accMs2 = vbt.kinematics.accMs2[i];
     frames[i].heightCm = vbt.kinematics.heightCm[i];
     frames[i].isGrinding = sticking.allGrindingFrameSet.has(i);
+    frames[i].liftPhase = sticking.perFramePhase?.[i] || null;
     frames[i].bio = biomechanics.perFrame[i];
   }
+
+  const repPoseProfiles = extractRepPoseProfiles(frames, vbt.reps, vbt.kinematics, exerciseConfig);
+  const poseComparison = comparePoseToBaseline(repPoseProfiles, personalProfile?.poseBaseline || null, exerciseConfig);
 
   const partialAnalysis = {
     exerciseId,
@@ -222,9 +228,12 @@ export function runPostProcessing(rawFrames, options = {}) {
     biomechanics,
     sticking,
     exerciseEval,
+    repPoseProfiles,
+    poseComparison,
     analyzedAt: new Date().toISOString(),
   };
 
+  partialAnalysis.performanceScores = computePerformanceScores(partialAnalysis, personalProfile);
   partialAnalysis.learningEligibility = evaluateLearningEligibility(partialAnalysis);
   partialAnalysis.recommendation = recommendNextSet(partialAnalysis, personalProfile, exerciseConfig, subjective);
   return partialAnalysis;

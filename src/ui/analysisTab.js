@@ -17,7 +17,8 @@ import {
   fmtTorque,
   fmtVel,
 } from '../utils/format.js';
-import { renderBarPathPlotSVG, renderSyncChartSVG } from './charts.js';
+import { renderBarPathPlotSVG, renderRepVelocityBarSVG, renderSyncChartSVG } from './charts.js';
+import { calculatePlateLoading } from '../engines/plateCalculator.js';
 
 export function renderAnalysisTab(container, state, callbacks) {
   const analysis = state.analysis;
@@ -30,6 +31,7 @@ export function renderAnalysisTab(container, state, callbacks) {
     onResetRepBounds,
     onSaveSession,
     onGoVideoTab,
+    onChangePlateBarKg,
   } = callbacks;
 
   if (!analysis) {
@@ -56,6 +58,7 @@ export function renderAnalysisTab(container, state, callbacks) {
   const pose = analysis.poseSummary || {};
   const bio = analysis.biomechanics?.summary || {};
   const stickSum = analysis.sticking?.summary || {};
+  const stickByRep = analysis.sticking?.byRep || [];
   const curFrame = analysis.frames?.[state.currentFrameIdx] || null;
   const totalFrames = analysis.frames?.length || 0;
   const trackPct = totalFrames > 0 ? ((totalFrames - lost.lostFrameCount) / totalFrames) * 100 : null;
@@ -63,7 +66,22 @@ export function renderAnalysisTab(container, state, callbacks) {
   const poseRatePct = poseAttempted > 0 ? ((pose.poseValidCount ?? 0) / poseAttempted) * 100 : null;
   const poseInfo = state.poseStatusInfo || null;
   const isUpper = analysis.exerciseConfig?.bodyRegion === 'upper';
+  const isMachine = !(analysis.exerciseConfig?.supportsLoadRecommendation ?? true);
   const elig = analysis.learningEligibility || { eligible: false, reasons: ['자격 미확인'] };
+  const poseCmp = analysis.poseComparison || { available: false };
+  const perfCards = analysis.performanceScores?.cards || [];
+  const plateBarKg = Number.isFinite(state.plateBarKg) ? state.plateBarKg : (isMachine ? 0 : 20);
+  const plateRes = calculatePlateLoading(analysis.loadKg ?? state.loadKg, {
+    barKg: plateBarKg,
+    isMachinePerSide: plateBarKg === 0 && isMachine,
+  });
+
+  const selPhaseRepIdx = Math.min(
+    Math.max(0, state.phaseRepIdx ?? 0),
+    Math.max(0, stickByRep.length - 1)
+  );
+  const activePhaseRow = stickByRep[selPhaseRepIdx] || null;
+  const ph = activePhaseRow?.phases || null;
 
   const chartOpts = state.chartOpts || {
     showKnee: !isUpper,
@@ -73,6 +91,7 @@ export function renderAnalysisTab(container, state, callbacks) {
     showElbow: isUpper,
     showShoulder: isUpper,
     showForearm: false,
+    showAccel: false,
     bpMode: 'all',
     bpRep: 1,
     zoomStart: 0,
@@ -98,6 +117,13 @@ export function renderAnalysisTab(container, state, callbacks) {
     : elig.eligible
       ? '기록 저장 + 학습 반영'
       : `기록만 저장 (학습 제외: ${elig.reasons.slice(0, 2).join(', ')})`;
+
+  const fmtAcc = (v) => (Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)} m/s²` : '—');
+  const scoreColor = (key, s) => {
+    if (s === null) return 'var(--muted)';
+    if (key === 'DIFF') return s >= 75 ? 'var(--red)' : s >= 45 ? 'var(--yellow)' : 'var(--green)';
+    return s >= 80 ? 'var(--green)' : s >= 55 ? 'var(--sky)' : 'var(--yellow)';
+  };
 
   container.innerHTML = `
     ${calNotice}
@@ -141,11 +167,39 @@ export function renderAnalysisTab(container, state, callbacks) {
       </button>
     </div>
 
+    <!-- Evidence-Based Performance Scores (MOVE / DIFF / PWR / STR) -->
+    <div class="card" style="margin-bottom:12px;" id="perfScoresCard">
+      <div class="card-header">
+        <h3 class="card-title">근거 기반 수행 지표 (MOVE · DIFF · PWR · STR)</h3>
+        <span class="badge badge-gray">산출식 공개</span>
+      </div>
+      <div class="perf-score-grid">
+        ${perfCards.map((c) => `
+          <div class="perf-score-tile">
+            <div class="perf-score-head">
+              <span class="perf-score-key">${escapeHtml(c.key)}</span>
+              <span class="perf-score-label">${escapeHtml(c.labelKo)}</span>
+            </div>
+            <div class="perf-score-val tabular" style="color:${scoreColor(c.key, c.score)};">
+              ${c.status === 'computed' ? `${c.score}<span class="kpi-unit">점</span>` : '보류'}
+            </div>
+            <div class="perf-score-bar"><div style="width:${c.status === 'computed' ? c.score : 0}%; background:${scoreColor(c.key, c.score)};"></div></div>
+            <div class="perf-score-meta">
+              ${c.status === 'computed'
+                ? `${escapeHtml(c.inputs.map((inp) => `${inp.label} ${inp.value}`).join(' · '))}<br/><span style="color:var(--muted)">식: ${escapeHtml(c.formulaKo)}</span>`
+                : `<span style="color:var(--yellow)">사유: ${escapeHtml(c.withheldReasonKo || '조건 미충족')}</span>`}
+            </div>
+          </div>
+        `).join('')}
+      </div>
+      <div class="disclaimer-note">${escapeHtml(analysis.performanceScores?.noteKo || '')}</div>
+    </div>
+
     <div class="analysis-grid">
-      <!-- Synchronized Velocity & Joint Angle Graph with Zoom -->
+      <!-- Synchronized Velocity, Acceleration & Joint Angle Graph with Zoom -->
       <div class="card span-2">
         <div class="card-header">
-          <h3 class="card-title">속도 · ${isUpper ? '상체' : '하체'} 관절각 동기화 그래프</h3>
+          <h3 class="card-title">속도 · 가속도 · ${isUpper ? '상체' : '하체'} 관절각 동기화 그래프</h3>
           <div class="toggle-grid">
             ${isUpper ? `
               <button class="btn btn-sm ${chartOpts.showElbow ? 'active-sky' : ''}" id="btnChartElbow">팔꿈치</button>
@@ -158,6 +212,7 @@ export function renderAnalysisTab(container, state, callbacks) {
               <button class="btn btn-sm ${chartOpts.showTrunk ? 'active' : ''}" id="btnChartTrunk">몸통</button>
               <button class="btn btn-sm ${chartOpts.showAnkle ? 'active-sky' : ''}" id="btnChartAnkle">발목</button>
             `}
+            <button class="btn btn-sm ${chartOpts.showAccel ? 'active-orange' : ''}" id="btnChartAccel">가속도</button>
           </div>
         </div>
         <div class="chart-box" id="syncChartBox"></div>
@@ -170,8 +225,8 @@ export function renderAnalysisTab(container, state, callbacks) {
         </div>
         <div class="sync-readout">
           <div class="sync-item"><span>프레임 / 시각</span><strong>#${curFrame?.frameIdx ?? '—'} · ${fmtTimePrecise(curFrame?.time)}</strong></div>
-          <div class="sync-item"><span>현재 속도</span><strong style="color:var(--green)">${fmtVel(curFrame?.vyMs)}</strong></div>
-          <div class="sync-item"><span>바벨 높이</span><strong>${fmtDistCm(curFrame?.heightCm)}</strong></div>
+          <div class="sync-item"><span>속도 / 가속도</span><strong style="color:var(--green)">${fmtVel(curFrame?.vyMs)} · ${fmtAcc(curFrame?.accMs2)}</strong></div>
+          <div class="sync-item"><span>바벨 높이 · 구간</span><strong>${fmtDistCm(curFrame?.heightCm)} · ${escapeHtml(curFrame?.liftPhase?.labelKo || '대기')}</strong></div>
           ${isUpper ? `
             <div class="sync-item"><span>팔꿈치 각도</span><strong style="color:var(--sky)">${fmtDeg(curFrame?.pose?.valid ? curFrame?.pose?.angles?.elbow : null)}</strong></div>
             <div class="sync-item"><span>어깨 각도</span><strong style="color:var(--yellow)">${fmtDeg(curFrame?.pose?.valid ? curFrame?.pose?.angles?.shoulder : null)}</strong></div>
@@ -184,6 +239,15 @@ export function renderAnalysisTab(container, state, callbacks) {
             <div class="sync-item"><span>몸통 기울기</span><strong>${fmtDeg(curFrame?.pose?.valid ? curFrame?.pose?.angles?.trunkLean : null)}</strong></div>
           `}
         </div>
+      </div>
+
+      <!-- Peak V / Mean V Grouped Bar Chart by Rep -->
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">반복별 속도 비교 (Peak V · Mean V)</h3>
+          <span class="card-meta">막대 클릭 시 재생</span>
+        </div>
+        <div class="chart-box" id="repVelBarBox"></div>
       </div>
 
       <!-- BarPath 2D Plot -->
@@ -213,6 +277,28 @@ export function renderAnalysisTab(container, state, callbacks) {
         </div>
       </div>
 
+      <!-- 8-Phase Concentric/Eccentric Breakdown Card -->
+      <div class="card span-2" id="eightPhaseCard">
+        <div class="card-header">
+          <h3 class="card-title">8구간 상승·하강 세분화 분석</h3>
+          <div class="toggle-grid">
+            ${stickByRep.map((r, i) => `<button type="button" class="btn btn-sm ${i === selPhaseRepIdx ? 'active' : ''}" data-phase-rep="${i}">${r.repIndex}회</button>`).join('')}
+          </div>
+        </div>
+        ${ph ? `
+          <div class="phase-grid-8">
+            <div class="phase-cell"><span>1. 초기 가속</span><strong>${fmtAcc(ph.initialAccel?.peakAccMs2)}</strong><small>시작 ${fmtVel(ph.initialAccel?.startVelMs, false)} · ${fmtNum(ph.initialAccel?.durationSec, 2)}s</small></div>
+            <div class="phase-cell"><span>2. 1차 속도 정점</span><strong style="color:var(--green)">${fmtVel(ph.firstPeak?.velMs)}</strong><small>ROM ${fmtPct(ph.firstPeak?.relativeRomPct)}</small></div>
+            <div class="phase-cell"><span>3. 스티킹 진입</span><strong style="color:var(--yellow)">${ph.stickingEntry ? fmtAcc(ph.stickingEntry.decelMs2) : '감지 없음'}</strong><small>${ph.stickingEntry ? `ROM ${fmtPct(ph.stickingEntry.startRomPct)}→${fmtPct(ph.stickingEntry.endRomPct)}` : '매끄러운 상승'}</small></div>
+            <div class="phase-cell"><span>4. 스티킹 구간</span><strong style="color:${ph.sticking ? 'var(--red)' : 'var(--green)'}">${ph.sticking ? `${fmtVel(ph.sticking.minVelMs)}` : '없음'}</strong><small>${ph.sticking ? `${fmtNum(ph.sticking.durationSec, 2)}s · ROM ${fmtPct(ph.sticking.relativeRomPct)}` : '정체 없음'}</small></div>
+            <div class="phase-cell"><span>5. 재가속</span><strong style="color:var(--sky)">${ph.reAccel ? `+${fmtVel(ph.reAccel.gainVelMs)}` : '—'}</strong><small>${ph.reAccel ? `탈출 ${fmtVel(ph.reAccel.exitVelMs, false)} · ${fmtNum(ph.reAccel.durationSec, 2)}s` : '재가속 불필요'}</small></div>
+            <div class="phase-cell"><span>6. 락아웃</span><strong>${fmtVel(ph.lockout?.entryVelMs)}</strong><small>ROM ${fmtPct(ph.lockout?.startRomPct)}~ · ${fmtNum(ph.lockout?.durationSec, 2)}s</small></div>
+            <div class="phase-cell"><span>7. 하강 (Ecc)</span><strong style="color:var(--sky)">${ph.eccentric ? fmtVel(ph.eccentric.meanVelMs) : '—'}</strong><small>${ph.eccentric ? `최대 ${fmtVel(ph.eccentric.peakVelMs, false)} · ${fmtNum(ph.eccentric.durationSec, 2)}s` : '상승 전용 구간'}</small></div>
+            <div class="phase-cell"><span>8. 전환 (정지)</span><strong>${fmtNum(ph.transition?.pauseDurationSec, 2)}s</strong><small>${ph.transition?.isBounce ? '바운스/터치앤고' : '컨트롤 정지'}</small></div>
+          </div>
+        ` : `<div class="disclaimer-note">유효한 반복 데이터가 있어야 8구간을 세분화할 수 있습니다.</div>`}
+      </div>
+
       <!-- Sticking Point & Grinding Card -->
       <div class="card">
         <div class="card-header">
@@ -232,7 +318,7 @@ export function renderAnalysisTab(container, state, callbacks) {
               <tr><th>반복</th><th>구간</th><th>위치</th><th>진입→최저→탈출</th><th>지속</th><th>${isUpper ? '팔꿈치/어깨/전완' : '무릎/고관절/몸통'}</th></tr>
             </thead>
             <tbody>
-              ${(analysis.sticking?.byRep || []).map((r) => `
+              ${stickByRep.map((r) => `
                 <tr class="${r.hasStickingPoint && r.frameIndex !== null ? 'clickable' : ''}" data-stick-frame="${r.frameIndex ?? ''}" data-stick-start="${r.stickingStartFrame ?? ''}" data-stick-end="${r.stickingEndFrame ?? ''}">
                   <td>${r.repIndex}회</td>
                   <td>${r.hasStickingPoint ? `<span class="badge badge-red">${escapeHtml(r.phaseLabel)}</span>` : '<span class="badge badge-green">없음</span>'}</td>
@@ -250,6 +336,46 @@ export function renderAnalysisTab(container, state, callbacks) {
         <div class="disclaimer-note">상승 가동범위 15~85% 내부의 반등 있는 저속 구간만 판정(추적 손실 ±2프레임 및 락아웃 감속 제외). 행을 터치하면 해당 구간을 재생합니다.</div>
       </div>
 
+      <!-- Personal Baseline Pose Comparison (Optimal / Actual at matched ROM%) -->
+      <div class="card" id="poseBaselineCard">
+        <div class="card-header">
+          <h3 class="card-title">개인 기준 자세 비교 (Optimal / Actual)</h3>
+          <span class="badge ${poseCmp.available ? 'badge-yellow' : 'badge-gray'}">
+            ${poseCmp.available ? (poseCmp.source === 'personal_history' ? '과거 기록 기준' : '세트 1회 기준') : '데이터 부족'}
+          </span>
+        </div>
+        ${poseCmp.available ? `
+          <div style="font-size:11px; color:var(--muted); margin-bottom:6px;">
+            기준: <strong>${escapeHtml(poseCmp.baselineLabelKo)}</strong> vs <strong>${escapeHtml(poseCmp.actualLabelKo)}</strong>
+            ${poseCmp.maxDrift ? ` · 최대 변화: <strong style="color:var(--yellow)">ROM ${poseCmp.maxDrift.romPct}% ${escapeHtml(poseCmp.maxDrift.jointLabelKo)} ${poseCmp.maxDrift.deltaDeg >= 0 ? '+' : ''}${poseCmp.maxDrift.deltaDeg}°</strong>` : ''}
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ROM</th>
+                  ${(poseCmp.compareLabelsKo || []).map((lbl) => `<th>${escapeHtml(lbl)}</th>`).join('')}
+                </tr>
+              </thead>
+              <tbody>
+                ${(poseCmp.rows || []).map((row) => `
+                  <tr class="${row.frameIdx !== null ? 'clickable' : ''}" data-jump-frame="${row.frameIdx ?? ''}">
+                    <td><strong>${row.romPct}%</strong></td>
+                    ${(poseCmp.compareKeys || []).map((k) => {
+                      const m = row.metrics[k];
+                      if (!m || (m.baseline === null && m.actual === null)) return '<td>—</td>';
+                      const driftCls = m.delta !== null && Math.abs(m.delta) >= 8 ? 'style="color:var(--yellow); font-weight:700;"' : '';
+                      return `<td ${driftCls}>${m.actual !== null ? `${Math.round(m.actual)}°` : '—'}<small style="display:block;color:var(--muted);font-size:9.5px;">기준 ${m.baseline !== null ? `${Math.round(m.baseline)}°` : '—'}${m.delta !== null ? ` (${m.delta >= 0 ? '+' : ''}${m.delta.toFixed(0)}°)` : ''}</small></td>`;
+                    }).join('')}
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        ` : `<div class="disclaimer-note">${escapeHtml(poseCmp.reasonKo || '관절 데이터를 더 확보하면 개인 기준 자세와 비교합니다.')}</div>`}
+        <div class="disclaimer-note">${escapeHtml(poseCmp.disclaimerKo || '')}</div>
+      </div>
+
       <!-- Rep-by-Rep VBT Table + Manual Boundary Editor -->
       <div class="card span-2">
         <div class="card-header">
@@ -260,7 +386,7 @@ export function renderAnalysisTab(container, state, callbacks) {
           <table class="data-table">
             <thead>
               <tr>
-                <th>반복</th><th>평균속도</th><th>최대속도</th><th>최소/90%</th><th>하강속도</th>
+                <th>반복</th><th>평균속도</th><th>최대속도</th><th>최소/90%</th><th>하강(평/최대)</th>
                 <th>손실률</th><th>ROM</th><th>상승/하강/정지</th><th>오차율</th><th>구간 조정</th>
               </tr>
             </thead>
@@ -281,7 +407,7 @@ export function renderAnalysisTab(container, state, callbacks) {
                     <td style="color:var(--green); font-weight:700;">${fmtVel(r.meanConcentricVel)}</td>
                     <td style="color:var(--sky);">${fmtVel(r.peakConcentricVel)}</td>
                     <td>${fmtVel(r.minConcentricVel, false)} / ${fmtVel(r.peak90Vel, false)}</td>
-                    <td>${fmtVel(r.meanEccentricVel, false)}</td>
+                    <td>${fmtVel(r.meanEccentricVel, false)} / ${fmtVel(r.peakEccentricVel, false)}</td>
                     <td style="color:${(r.velocityLossPct ?? 0) >= 25 ? 'var(--red)' : 'var(--text)'}">${fmtPct(r.velocityLossPct)}</td>
                     <td>${fmtDistCm(r.romCm)}</td>
                     <td>${fmtNum(r.concentricDuration, 2)}/${fmtNum(r.eccentricDuration, 2)}/${fmtNum(r.pauseDuration, 2)}s</td>
@@ -300,6 +426,26 @@ export function renderAnalysisTab(container, state, callbacks) {
               }).join('') || '<tr><td colspan="10" style="color:var(--muted)">인식된 반복이 없습니다.</td></tr>'}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      <!-- Plate Loading Calculator (Per Side) -->
+      <div class="card" id="plateCalcCard">
+        <div class="card-header">
+          <h3 class="card-title">원판 구성 계산기 (Per Side)</h3>
+          <div class="toggle-grid">
+            ${[20, 15, 0].map((bKg) => `<button type="button" class="btn btn-sm ${plateBarKg === bKg ? 'active' : ''}" data-plate-bar="${bKg}">${bKg === 0 ? '머신(0kg)' : `바 ${bKg}kg`}</button>`).join('')}
+          </div>
+        </div>
+        <div style="font-size:13px; font-weight:700; margin-bottom:8px;">
+          ${plateRes.valid ? `${plateRes.targetKg} kg · <span style="color:var(--sky)">${escapeHtml(plateRes.summaryTextKo)}</span>` : escapeHtml(plateRes.summaryTextKo)}
+        </div>
+        <div class="plate-badge-row">
+          ${plateRes.perSidePlates.map((p) => `
+            <span class="plate-chip" style="background:${p.color.bg}; color:${p.color.fg};">
+              ${p.kg}kg × ${p.count}
+            </span>
+          `).join('')}
         </div>
       </div>
 
@@ -332,7 +478,7 @@ export function renderAnalysisTab(container, state, callbacks) {
       </div>
 
       <!-- Quality Analysis & Sport-Specific Insights -->
-      <div class="card">
+      <div class="card span-2">
         <div class="card-header">
           <h3 class="card-title">품질 분석 · 종목별 관절 ROM</h3>
           ${poseBadge}
@@ -342,7 +488,7 @@ export function renderAnalysisTab(container, state, callbacks) {
           <div class="sync-item"><span>추적 손실 프레임</span><strong style="color:${lost.lostFrameCount > 0 ? 'var(--red)' : 'var(--green)'}">${lost.lostFrameCount}프레임 (${lost.lostSegments.length}구간)</strong></div>
           <div class="sync-item"><span>관절 AI 인식률</span><strong style="color:var(--sky)">${fmtPct(poseRatePct)} (${pose.poseValidCount ?? 0}/${poseAttempted})</strong></div>
           <div class="sync-item"><span>보정 방식</span><strong>${escapeHtml(analysis.calibration?.labelKo || analysis.calibration?.method || '미보정')}</strong></div>
-          <div class="sync-item"><span>분석 모드</span><strong>${analysis.analysisMode === 'preview' ? `빠른 미리보기 (${analysis.analysisFps ?? '—'}fps · 참고용)` : `정밀 분석 (${analysis.analysisFps ?? '—'}fps)`}${Number.isFinite(analysis.analysisElapsedSec) ? ` · ${analysis.analysisElapsedSec.toFixed(1)}s` : ''}</strong></div>
+          <div class="sync-item"><span>분석 모드</span><strong>${analysis.analysisMode === 'preview' ? `빠른 미리보기 (${analysis.analysisFps ?? '—'}fps · 참고용)` : analysis.analysisMode === 'standard' ? `표준 분석 (${analysis.analysisFps ?? '—'}fps)` : `정밀 분석 (${analysis.analysisFps ?? '—'}fps)`}${Number.isFinite(analysis.analysisElapsedSec) ? ` · ${analysis.analysisElapsedSec.toFixed(1)}s` : ''}</strong></div>
           <div class="sync-item"><span>오프라인 준비</span><strong>앱 ${state.offlineStatus?.appReady ? '완료' : '대기'} · AI ${state.offlineStatus?.aiReady ? '완료' : `${state.offlineStatus?.aiCachedCount ?? 0}/${state.offlineStatus?.aiTotalCount ?? 0}`}</strong></div>
         </div>
         <div class="insight-list">
@@ -358,7 +504,7 @@ export function renderAnalysisTab(container, state, callbacks) {
           <div class="insight-row">
             <div>
               <strong>관절별 ROM (최소 ~ 최대)</strong>
-              <small>시도 ${poseAttempted} · 유효 ${pose.poseValidCount ?? 0} · 이상치제거 ${(pose.rejectedBoneSpikes ?? 0) + (pose.rejectedJumps ?? 0)} · 실패 ${pose.poseFailureCount ?? 0}</small>
+              <small>시도 ${poseAttempted} · 유효 ${pose.poseValidCount ?? 0} · 보간 ${pose.interpolatedPoseFrames ?? 0} · 이상치제거 ${(pose.rejectedBoneSpikes ?? 0) + (pose.rejectedJumps ?? 0)} · 실패 ${pose.poseFailureCount ?? 0}</small>
             </div>
             <div style="text-align:right; font-family:var(--font-mono); font-size:11px; color:var(--sky);">
               ${isUpper ? `
@@ -385,9 +531,14 @@ export function renderAnalysisTab(container, state, callbacks) {
     showElbow: isUpper ? chartOpts.showElbow : false,
     showShoulder: isUpper ? chartOpts.showShoulder : false,
     showForearm: isUpper ? chartOpts.showForearm : false,
+    showAccel: Boolean(chartOpts.showAccel),
     zoomStartFrac: zStart / 100,
     zoomEndFrac: zEnd / 100,
     onSelectFrame: (idx) => onJumpToFrame(idx),
+  });
+
+  renderRepVelocityBarSVG(container.querySelector('#repVelBarBox'), analysis, {
+    onSelectRep: (idx) => onPlayRep(idx),
   });
 
   renderBarPathPlotSVG(container.querySelector('#barPathPlotBox'), analysis, chartOpts.bpMode, chartOpts.bpRep);
@@ -407,6 +558,7 @@ export function renderAnalysisTab(container, state, callbacks) {
   toggleOpt('#btnChartElbow', 'showElbow');
   toggleOpt('#btnChartShoulder', 'showShoulder');
   toggleOpt('#btnChartForearm', 'showForearm');
+  toggleOpt('#btnChartAccel', 'showAccel');
 
   container.querySelector('#rngZoomStart')?.addEventListener('input', (e) => {
     const v = Number(e.target.value);
@@ -428,6 +580,26 @@ export function renderAnalysisTab(container, state, callbacks) {
       state.chartOpts.bpMode = btn.dataset.bpmode;
       renderAnalysisTab(container, state, callbacks);
     });
+  });
+  container.querySelectorAll('[data-phase-rep]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.phaseRepIdx = Number(btn.dataset.phaseRep);
+      renderAnalysisTab(container, state, callbacks);
+    });
+  });
+  container.querySelectorAll('[data-plate-bar]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const bKg = Number(btn.dataset.plateBar);
+      if (onChangePlateBarKg) onChangePlateBarKg(bKg);
+      else {
+        state.plateBarKg = bKg;
+        renderAnalysisTab(container, state, callbacks);
+      }
+    });
+  });
+  container.querySelectorAll('[data-jump-frame]').forEach((row) => {
+    const fi = row.dataset.jumpFrame;
+    if (fi !== '') row.addEventListener('click', () => onJumpToFrame(Number(fi)));
   });
   container.querySelectorAll('[data-play-rep]').forEach((btn) => {
     btn.addEventListener('click', () => onPlayRep(Number(btn.dataset.playRep)));

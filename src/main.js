@@ -46,6 +46,8 @@ import { renderOverlayFrame } from './ui/canvasRenderer.js';
 import { renderAnalysisTab } from './ui/analysisTab.js';
 import { renderHistoryTab } from './ui/historyTab.js';
 import { renderAITab } from './ui/aiTab.js';
+import { renderMiniSparklineSVG } from './ui/charts.js';
+import { calculatePlateLoading } from './engines/plateCalculator.js';
 
 const poseEngine = new PoseAIEngine();
 
@@ -134,8 +136,13 @@ const state = {
     jointAngles: true,
     momentArm: true,
     sticking: true,
+    plateBox: true,
+    baselinePose: false,
     hud: true,
   },
+
+  plateBarKg: 20,
+  phaseRepIdx: 0,
 
   analyzing: false,
   exporting: false,
@@ -158,6 +165,8 @@ const state = {
       sticking: true,
       momentArm: true,
       refLines: true,
+      plateBox: true,
+      baselinePose: false,
     },
   },
   analyzeSignal: { cancelled: false },
@@ -183,6 +192,7 @@ const state = {
     showElbow: true,
     showShoulder: true,
     showForearm: false,
+    showAccel: false,
     bpMode: 'all',
     bpRep: 1,
     zoomStart: 0,
@@ -423,6 +433,12 @@ function buildAppShell() {
                 <div class="metric-cell"><span class="metric-cell-label">속도손실</span><span class="metric-cell-val" id="qkLoss">—</span></div>
                 <div class="metric-cell"><span class="metric-cell-label">수평편차</span><span class="metric-cell-val yellow" id="qkErr">—</span></div>
               </div>
+              <div class="lift-sub-strip" id="videoLiftSubStrip" style="display:none;">
+                <div class="lift-sub-cell"><span>스티킹</span><strong id="qkStickRom" style="color:var(--red);">—</strong></div>
+                <div class="lift-sub-cell"><span>ROM 유지율</span><strong id="qkRomRet" style="color:var(--green);">—</strong></div>
+                <div class="lift-sub-cell"><span>최대 가속도</span><strong id="qkPeakAcc" style="color:var(--sky);">—</strong></div>
+              </div>
+              <div class="mini-sparkline-box" id="videoMiniSparkline" style="display:none;"></div>
               <div class="mode-precision-note" id="modePrecisionNote"></div>
               <button type="button" class="video-rec-banner" id="videoRecBanner" style="display:none;"></button>
 
@@ -459,7 +475,9 @@ function buildAppShell() {
               <div class="overlay-chip-row" aria-label="오버레이 개별 설정">
                 <button id="btnBarbellLock" class="btn btn-sm" type="button">바벨 고정</button>
                 <button class="btn btn-sm active" data-ov="barpath" type="button">바패스</button>
+                <button class="btn btn-sm active" data-ov="plateBox" type="button">원판 박스</button>
                 <button class="btn btn-sm active-sky" data-ov="skeleton" type="button">AI 골격</button>
+                <button class="btn btn-sm" data-ov="baselinePose" type="button">기준 자세</button>
                 <button class="btn btn-sm active-sky" data-ov="jointAngles" type="button">관절각</button>
                 <button class="btn btn-sm active" data-ov="hud" type="button">속도 HUD</button>
                 <button class="btn btn-sm active-yellow" data-ov="momentArm" type="button">모멘트암</button>
@@ -765,6 +783,14 @@ function drawCurrentFrame() {
     videoDisplayCtx,
     allowLoupePixels: state.pixelAccessStatus ? state.pixelAccessStatus.ok !== false : true,
   });
+  if (state.analysis && state.activeTab === 'video') {
+    const sb = document.getElementById('videoMiniSparkline');
+    if (sb && sb.style.display !== 'none') {
+      renderMiniSparklineSVG(sb, state.analysis, state.currentFrameIdx, {
+        onSelectFrame: (idx) => jumpToFrame(idx),
+      });
+    }
+  }
 }
 
 function updateStatusBadges() {
@@ -878,6 +904,33 @@ function updateQuickKPIs() {
   setHtml('qkLoss', vbt?.velocityLossPct !== null && vbt?.velocityLossPct !== undefined ? vbt.velocityLossPct.toFixed(1) : null, '%');
   // 수평편차 (cm) — falls back strictly to "—" when uncalibrated
   setHtml('qkErr', bp?.maxHorizontalDevCm !== null && bp?.maxHorizontalDevCm !== undefined ? bp.maxHorizontalDevCm.toFixed(1) : null, 'cm');
+
+  const subStrip = document.getElementById('videoLiftSubStrip');
+  const sparkBox = document.getElementById('videoMiniSparkline');
+  if (subStrip && sparkBox) {
+    if (!state.analysis) {
+      subStrip.style.display = 'none';
+      sparkBox.style.display = 'none';
+      sparkBox.innerHTML = '';
+    } else {
+      subStrip.style.display = 'grid';
+      const stRom = state.analysis.sticking?.summary?.avgStickingRomPct;
+      const romRet = vbt?.romRetentionPct;
+      const validAccs = (state.analysis.vbt?.reps || []).filter((r) => !r.isIncomplete && Number.isFinite(r.peakAcc)).map((r) => r.peakAcc);
+      const peakAcc = validAccs.length > 0 ? Math.max(...validAccs) : null;
+      const elS = document.getElementById('qkStickRom');
+      const elR = document.getElementById('qkRomRet');
+      const elA = document.getElementById('qkPeakAcc');
+      if (elS) elS.textContent = Number.isFinite(stRom) ? `ROM ${Math.round(stRom)}%` : '없음';
+      if (elR) elR.textContent = Number.isFinite(romRet) ? `${romRet.toFixed(1)}%` : '—';
+      if (elA) elA.textContent = Number.isFinite(peakAcc) ? `${peakAcc.toFixed(2)} m/s²` : '—';
+
+      sparkBox.style.display = 'block';
+      renderMiniSparklineSVG(sparkBox, state.analysis, state.currentFrameIdx, {
+        onSelectFrame: (idx) => jumpToFrame(idx),
+      });
+    }
+  }
 
   const note = document.getElementById('modePrecisionNote');
   if (note) {
@@ -1795,9 +1848,13 @@ async function runAnalysis() {
         sticking: {
           avgStickingRomPct: state.analysis.sticking.summary.avgStickingRomPct,
           avgGrindingVelMs: state.analysis.sticking.summary.avgGrindingVelMs,
+          avgKneeDeg: state.analysis.sticking.byRep?.find((r) => Number.isFinite(r.kneeDeg))?.kneeDeg ?? null,
+          avgHipDeg: state.analysis.sticking.byRep?.find((r) => Number.isFinite(r.hipDeg))?.hipDeg ?? null,
+          avgElbowDeg: state.analysis.sticking.byRep?.find((r) => Number.isFinite(r.elbowDeg))?.elbowDeg ?? null,
         },
         biomechanics: state.analysis.biomechanics.summary,
         poseSummary: state.analysis.poseSummary,
+        poseProfile: state.analysis.repPoseProfiles?.[0] || null,
         recommendation: state.analysis.recommendation,
         calibration: state.calibration,
         videoMeta: {
@@ -2147,9 +2204,13 @@ function refreshAnalysisTab() {
         sticking: {
           avgStickingRomPct: state.analysis.sticking.summary.avgStickingRomPct,
           avgGrindingVelMs: state.analysis.sticking.summary.avgGrindingVelMs,
+          avgKneeDeg: state.analysis.sticking.byRep?.find((r) => Number.isFinite(r.kneeDeg))?.kneeDeg ?? null,
+          avgHipDeg: state.analysis.sticking.byRep?.find((r) => Number.isFinite(r.hipDeg))?.hipDeg ?? null,
+          avgElbowDeg: state.analysis.sticking.byRep?.find((r) => Number.isFinite(r.elbowDeg))?.elbowDeg ?? null,
         },
         biomechanics: state.analysis.biomechanics.summary,
         poseSummary: state.analysis.poseSummary,
+        poseProfile: state.analysis.repPoseProfiles?.[0] || null,
         recommendation: state.analysis.recommendation,
         calibration: state.calibration,
       });
@@ -3069,6 +3130,16 @@ function bindUIEvents() {
       y: f.rawY,
       status: f.status,
     })),
+    getLiftGradeSummary: () => (state.analysis ? {
+      has8Phases: Boolean(state.analysis.sticking?.byRep?.some((r) => Boolean(r.phases))),
+      performanceScores: state.analysis.performanceScores || null,
+      poseComparison: state.analysis.poseComparison ? {
+        available: state.analysis.poseComparison.available,
+        source: state.analysis.poseComparison.source,
+        maxDrift: state.analysis.poseComparison.maxDrift || null,
+      } : null,
+      plateLoading: calculatePlateLoading(state.analysis.loadKg ?? state.loadKg, { barKg: state.plateBarKg }),
+    } : null),
     cancel: cancelExport,
     run: async (mode = 'analyzed', opts = {}) => {
       const res = await runVideoExport(mode, { ...opts, autoDownload: false });

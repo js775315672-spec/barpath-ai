@@ -781,16 +781,19 @@ export async function analyzeVideoFrames(video, options) {
     return trackRes;
   };
 
-  // === TIER 1: WebCodecs zero-seek sequential MP4 decoding (when refIdx === 0 & sourceFile is MP4) ===
+  // === TIER 1: WebCodecs zero-seek sequential MP4 decoding (refIdx 0..240 & local MP4) ===
   let usedWebCodecsPhase1 = false;
+  let wcGrayCache = null;
   if (
-    refIdx === 0 &&
+    refIdx >= 0 &&
+    refIdx <= 240 &&
     sourceFile &&
     typeof sourceFile.slice === 'function' &&
     typeof VideoDecoder !== 'undefined' &&
     typeof EncodedVideoChunk !== 'undefined'
   ) {
     try {
+      if (refIdx > 0) wcGrayCache = new Array(refIdx);
       const wcRes = await decodeMp4SequentialFrames(
         sourceFile,
         timestamps,
@@ -805,6 +808,30 @@ export async function analyzeVideoFrames(video, options) {
             ? (rot.rotation + wcTkhdRot) % 360
             : rot.rotation;
           const wantPoseNow = doPoseInPhase1 && (i % poseStride === 0);
+
+          if (i < refIdx && wcGrayCache) {
+            const pxRes = await readPixelsSafe(vf, true, null, effRot);
+            let poseObj = makeEmptyPose(initPoseStatus);
+            if (wantPoseNow) {
+              const tp = nowMs();
+              poseObj = runPoseOnCanvas({ x: tx, y: ty });
+              poseMs += nowMs() - tp;
+            }
+            wcGrayCache[i] = { gray: pxRes.gray, reqT, actualTime: ptsSec, seekTimedOut: false, isDuplicateFrame: isDup, pose: poseObj };
+            if (i === 0 || i % 6 === 0) {
+              const pct = Math.min(progressive && enablePoseAI ? 60 : 99, Math.round(((i + 1) / total) * (progressive && enablePoseAI ? 60 : 100)));
+              onProgress({
+                phase: 'analyzing',
+                pct,
+                framePct: Math.round(((i + 1) / total) * 100),
+                frameIdx: i,
+                total,
+                message: `고속 프레임 준비 ${i + 1}/${total} (${Math.round(((i + 1) / total) * 100)}%)`,
+              });
+            }
+            return true;
+          }
+
           const useRoi = trackerInitOk && tracker.lostStreak === 0 && !wantPoseNow && !enableStabilization;
           const roiBox = useRoi ? tracker.getRecommendedROI(width, height) : null;
           const pxRes = await readPixelsSafe(vf, !useRoi, roiBox, effRot);
@@ -819,7 +846,7 @@ export async function analyzeVideoFrames(video, options) {
 
           const trackRes = trackSingleStep(i, pxRes, reqT, ptsSec, false, isDup, poseObj);
           const pct = Math.min(progressive && enablePoseAI ? 60 : 99, Math.round(((i + 1) / total) * (progressive && enablePoseAI ? 60 : 100)));
-          if (i === 0 || i === total - 1 || i % 4 === 0) {
+          if (i === refIdx || i === total - 1 || i % 4 === 0) {
             onProgress({
               phase: 'analyzing',
               pct,
@@ -845,10 +872,61 @@ export async function analyzeVideoFrames(video, options) {
         usedWebCodecsPhase1 = true;
         decoderType = 'webcodecs';
         if (wcRes.cancelled) {
+          wcGrayCache = null;
           return { cancelled: true, frames: frames.filter(Boolean), width, height, scale, fps: safeFps, poseReady, refIdx };
         }
+        // Track backward from refIdx - 1 -> 0 using the cached WebCodecs grayscale frames
+        if (wcGrayCache) {
+          if (trackerInitOk) tracker.resetToAnchor();
+          let backCamTotalDx = 0;
+          let backCamTotalDy = 0;
+          for (let i = refIdx - 1; i >= 0; i--) {
+            const fd = wcGrayCache[i];
+            if (!fd) continue;
+            let trackRes;
+            let camDx = 0;
+            let camDy = 0;
+            if (!trackerInitOk) {
+              trackRes = { frameIdx: i, x: null, y: null, tracked: false, confidence: 0, anchorScore: 0, status: 'init_failed' };
+            } else {
+              if (enableStabilization && stabilizer.initialized) {
+                const stab = stabilizer.estimate(fd.gray, width, height);
+                camDx = stab.camDx;
+                camDy = stab.camDy;
+                backCamTotalDx = stab.totalDx;
+                backCamTotalDy = stab.totalDy;
+              }
+              trackRes = tracker.trackFrame(fd.gray, width, height, i);
+            }
+            frames[i] = {
+              frameIdx: i,
+              time: fd.reqT,
+              requestedTime: fd.reqT,
+              actualTime: fd.actualTime,
+              seekTimedOut: fd.seekTimedOut,
+              isDuplicateFrame: fd.isDuplicateFrame,
+              rawX: trackRes.tracked ? trackRes.x : null,
+              rawY: trackRes.tracked ? trackRes.y : null,
+              x: trackRes.tracked ? trackRes.x : null,
+              y: trackRes.tracked ? trackRes.y : null,
+              tracked: trackRes.tracked,
+              confidence: trackRes.confidence,
+              anchorScore: trackRes.anchorScore ?? trackRes.confidence,
+              status: trackRes.status,
+              camDx,
+              camDy,
+              camTotalDx: backCamTotalDx,
+              camTotalDy: backCamTotalDy,
+              pose: fd.pose,
+            };
+          }
+          wcGrayCache = null;
+        }
+      } else {
+        wcGrayCache = null;
       }
     } catch (err) {
+      wcGrayCache = null;
       if (err && err.__barpathPixelError) return makePixelErrorReturn(err);
       // Otherwise fall back cleanly to <video> decoder
       usedWebCodecsPhase1 = false;

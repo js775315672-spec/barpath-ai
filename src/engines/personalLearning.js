@@ -10,6 +10,7 @@
  */
 
 import { computeMean } from './signal.js';
+import { buildPersonalPoseBaseline } from './poseBaseline.js';
 
 const DB_NAME = 'barpath_ai_db';
 const DB_VERSION = 2;
@@ -144,6 +145,7 @@ function normalizeSessionRecord(session) {
     sticking: session.sticking || {},
     biomechanics: session.biomechanics || {},
     poseSummary: session.poseSummary || {},
+    poseProfile: session.poseProfile || null,
     recommendation: session.recommendation || null,
     calibration: session.calibration || null,
     notes: String(session.notes || ''),
@@ -403,6 +405,32 @@ export function buildPersonalProfile(sessions, exerciseId, exerciseMvt = 0.15, o
       }
     : null;
 
+  const poseBaseline = buildPersonalPoseBaseline(cleanSessions.map((s) => ({ ...s, tier: tiered.find((t) => t.id === s.id)?.tier || s.tier })), exerciseId, options);
+
+  const e1rmHistory = chronological
+    .filter((s) => Number.isFinite(s.summary?.estimatedE1RM) && s.summary.estimatedE1RM > 0)
+    .map((s) => ({
+      date: String(s.createdAt || '').slice(0, 10),
+      e1rm: Math.round(s.summary.estimatedE1RM * 10) / 10,
+      loadKg: s.loadKg ?? null,
+    }));
+
+  const stickRows = active
+    .map((s) => s.sticking)
+    .filter((st) => st && Number.isFinite(st.avgStickingRomPct));
+  const stickKnees = stickRows.map((st) => st.avgKneeDeg).filter((v) => Number.isFinite(v));
+  const stickHips = stickRows.map((st) => st.avgHipDeg).filter((v) => Number.isFinite(v));
+  const stickElbows = stickRows.map((st) => st.avgElbowDeg).filter((v) => Number.isFinite(v));
+  const recurringStickingJoint = stickRows.length > 0
+    ? {
+        sessionCount: stickRows.length,
+        avgRomPct: computeMean(stickRows.map((st) => st.avgStickingRomPct)),
+        avgKneeDeg: stickKnees.length > 0 ? computeMean(stickKnees) : null,
+        avgHipDeg: stickHips.length > 0 ? computeMean(stickHips) : null,
+        avgElbowDeg: stickElbows.length > 0 ? computeMean(stickElbows) : null,
+      }
+    : null;
+
   return {
     exerciseId,
     activeCount: active.length,
@@ -416,6 +444,9 @@ export function buildPersonalProfile(sessions, exerciseId, exerciseMvt = 0.15, o
     typicalStickingRomPct: computeMean(sticks),
     improvementTrend,
     recommendationFeedback,
+    poseBaseline,
+    e1rmHistory,
+    recurringStickingJoint,
     noteKo: '개인 학습은 신경망 재학습이 아니라 기기 내부 통계·중량-속도 프로파일을 지속적으로 갱신하는 방식입니다.',
   };
 }

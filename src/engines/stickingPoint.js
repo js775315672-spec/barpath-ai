@@ -69,12 +69,25 @@ function emptyStickRow(repIndex, hasCal) {
     horizontalDevCm: null,
     phaseLabel: '—',
     confidence: hasCal ? 'calibrated' : 'relative_only',
+    phases: null,
   };
 }
+
+const PHASE_META = {
+  eccentric: { code: 'eccentric', labelKo: '하강', color: '#38bdf8' },
+  transition: { code: 'transition', labelKo: '전환', color: '#a78bfa' },
+  initial_accel: { code: 'initial_accel', labelKo: '초기 가속', color: '#22c55e' },
+  first_peak: { code: 'first_peak', labelKo: '속도 정점', color: '#4ade80' },
+  sticking: { code: 'sticking', labelKo: '스티킹', color: '#ef4444' },
+  re_accel: { code: 're_accel', labelKo: '재가속', color: '#facc15' },
+  lockout: { code: 'lockout', labelKo: '락아웃', color: '#60a5fa' },
+  idle: { code: 'idle', labelKo: '대기', color: '#64748b' },
+};
 
 export function analyzeStickingPoints(frames, reps, kinematics, calibration = null, exerciseId = 'deadlift', options = {}) {
   const vyMs = kinematics?.vyMs || [];
   const vyPxS = kinematics?.vyPxS || [];
+  const accMs2 = kinematics?.accMs2 || [];
   const times = kinematics?.times || [];
   const hasCal = Boolean(calibration && Number.isFinite(calibration.mmPerPx) && calibration.mmPerPx > 0);
   const velSeries = hasCal ? vyMs : vyPxS;
@@ -86,10 +99,26 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
     : null;
 
   const refX = frames.find((f) => f?.tracked)?.stabX ?? frames.find((f) => f?.tracked)?.x ?? null;
+  const perFramePhase = new Array(frames.length).fill(null).map(() => ({ ...PHASE_META.idle }));
 
   const byRep = reps.map((rep) => {
     const cStart = rep.concentricStartFrame;
     const cEnd = rep.concentricEndFrame;
+    const eStart = rep.eccentricStartFrame;
+    const eEnd = rep.eccentricEndFrame;
+
+    // Paint eccentric & transition frames even for partial reps when valid boundaries exist
+    if (eStart !== null && eEnd !== null && eEnd >= eStart) {
+      for (let i = Math.max(0, eStart); i <= Math.min(frames.length - 1, eEnd); i++) {
+        perFramePhase[i] = { ...PHASE_META.eccentric };
+      }
+      if (cStart !== null && cStart > eEnd + 1) {
+        for (let i = Math.max(0, eEnd + 1); i < Math.min(frames.length, cStart); i++) {
+          perFramePhase[i] = { ...PHASE_META.transition };
+        }
+      }
+    }
+
     if (rep.isIncomplete || cStart === null || cEnd === null || cEnd - cStart < 5) {
       return emptyStickRow(rep.repIndex, hasCal);
     }
@@ -102,15 +131,18 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
     const minY = ys.length > 0 ? Math.min(...ys) : 0;
     const maxY = ys.length > 0 ? Math.max(...ys) : 1;
     const romPx = Math.max(1, maxY - minY);
+    const romPctAt = (idx) => {
+      const y = kinematics.smoothUpPx?.[idx];
+      if (y === null || !Number.isFinite(y)) return null;
+      return Math.max(0, Math.min(100, ((y - minY) / romPx) * 100));
+    };
 
     let winStart = cStart + Math.max(1, Math.floor((cEnd - cStart) * 0.15));
     let winEnd = cEnd - Math.max(1, Math.floor((cEnd - cStart) * 0.15));
     const romIndices = [];
     for (let i = cStart; i <= cEnd; i++) {
-      const y = kinematics.smoothUpPx?.[i];
-      if (y === null || !Number.isFinite(y)) continue;
-      const relPct = ((y - minY) / romPx) * 100;
-      if (relPct >= 15 && relPct <= 85) romIndices.push(i);
+      const relPct = romPctAt(i);
+      if (relPct !== null && relPct >= 15 && relPct <= 85) romIndices.push(i);
     }
     if (romIndices.length >= 4) {
       winStart = romIndices[0];
@@ -282,6 +314,123 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
       }
     }
 
+    // 8-phase lift breakdown (initialAccel, firstPeak, stickingEntry, sticking, reAccel, lockout, eccentric, transition)
+    const maxAccIn = (f0, f1) => {
+      if (!hasCal) return null;
+      let mx = -Infinity;
+      for (let i = Math.max(0, f0); i <= Math.min(accMs2.length - 1, f1); i++) {
+        const a = accMs2[i];
+        if (frames[i]?.tracked && Number.isFinite(a) && a > mx) mx = a;
+      }
+      return Number.isFinite(mx) ? mx : null;
+    };
+    const minAccIn = (f0, f1) => {
+      if (!hasCal) return null;
+      let mn = Infinity;
+      for (let i = Math.max(0, f0); i <= Math.min(accMs2.length - 1, f1); i++) {
+        const a = accMs2[i];
+        if (frames[i]?.tracked && Number.isFinite(a) && a < mn) mn = a;
+      }
+      return Number.isFinite(mn) ? mn : null;
+    };
+
+    const accelEndFrame = firstPeakIdx >= cStart ? firstPeakIdx : Math.min(cEnd, cStart + Math.max(1, Math.round((cEnd - cStart) * 0.4)));
+    let lockoutStartFrame = cEnd;
+    const lockSearchFrom = hasStickingPoint && postPeakIdx > stickIdx ? postPeakIdx : accelEndFrame;
+    for (let i = Math.max(cStart, lockSearchFrom); i <= cEnd; i++) {
+      const rp = romPctAt(i);
+      if (rp !== null && rp >= 85) {
+        lockoutStartFrame = i;
+        break;
+      }
+    }
+
+    const phases = {
+      initialAccel: {
+        startFrame: cStart,
+        endFrame: accelEndFrame,
+        startVelMs: hasCal && Number.isFinite(vyMs[cStart]) ? vyMs[cStart] : null,
+        peakAccMs2: maxAccIn(cStart, accelEndFrame),
+        durationSec: Math.max(0, (times[accelEndFrame] ?? 0) - (times[cStart] ?? 0)),
+        endRomPct: romPctAt(accelEndFrame),
+      },
+      firstPeak: firstPeakIdx >= cStart
+        ? {
+            frameIndex: firstPeakIdx,
+            timeSec: times[firstPeakIdx] ?? null,
+            velMs: hasCal && Number.isFinite(vyMs[firstPeakIdx]) ? vyMs[firstPeakIdx] : null,
+            relativeRomPct: romPctAt(firstPeakIdx),
+          }
+        : null,
+      stickingEntry: hasStickingPoint && firstPeakIdx >= cStart && stickIdx > firstPeakIdx
+        ? {
+            startFrame: firstPeakIdx,
+            endFrame: stickIdx,
+            entryVelMs: hasCal && Number.isFinite(vyMs[firstPeakIdx]) ? vyMs[firstPeakIdx] : null,
+            decelMs2: minAccIn(firstPeakIdx, stickIdx),
+            startRomPct: romPctAt(firstPeakIdx),
+            endRomPct: romPctAt(stickIdx),
+          }
+        : null,
+      sticking: hasStickingPoint && stickIdx >= 0
+        ? {
+            startFrame: stickingStartFrame,
+            endFrame: stickingEndFrame,
+            minFrame: stickIdx,
+            minVelMs: hasCal ? stickVel : null,
+            durationSec: stickingDurationSec,
+            relativeRomPct,
+            heightCm,
+            phaseLabel,
+          }
+        : null,
+      reAccel: hasStickingPoint && postPeakIdx > stickIdx
+        ? {
+            startFrame: stickIdx,
+            endFrame: postPeakIdx,
+            exitVelMs: hasCal && Number.isFinite(vyMs[postPeakIdx]) ? vyMs[postPeakIdx] : null,
+            gainVelMs: hasCal && Number.isFinite(postPeak) && Number.isFinite(stickVel) ? Math.max(0, postPeak - stickVel) : null,
+            peakAccMs2: maxAccIn(stickIdx, postPeakIdx),
+            durationSec: Math.max(0, (times[postPeakIdx] ?? 0) - (times[stickIdx] ?? 0)),
+          }
+        : null,
+      lockout: {
+        startFrame: lockoutStartFrame,
+        endFrame: cEnd,
+        entryVelMs: hasCal && Number.isFinite(vyMs[lockoutStartFrame]) ? vyMs[lockoutStartFrame] : null,
+        durationSec: Math.max(0, (times[cEnd] ?? 0) - (times[lockoutStartFrame] ?? 0)),
+        startRomPct: romPctAt(lockoutStartFrame),
+      },
+      eccentric: eStart !== null && eEnd !== null && eEnd >= eStart
+        ? {
+            startFrame: eStart,
+            endFrame: eEnd,
+            meanVelMs: rep.meanEccentricVel ?? null,
+            peakVelMs: rep.peakEccentricVel ?? null,
+            durationSec: rep.eccentricDuration ?? Math.max(0, (times[eEnd] ?? 0) - (times[eStart] ?? 0)),
+          }
+        : null,
+      transition: {
+        pauseDurationSec: rep.pauseDuration ?? 0,
+        isBounce: (rep.pauseDuration ?? 0) < 0.10,
+      },
+    };
+
+    // Paint concentric phases in priority order
+    for (let i = Math.max(0, cStart); i <= Math.min(frames.length - 1, cEnd); i++) {
+      if (i <= accelEndFrame) perFramePhase[i] = { ...PHASE_META.initial_accel };
+      else if (i >= lockoutStartFrame) perFramePhase[i] = { ...PHASE_META.lockout };
+      else if (hasStickingPoint && postPeakIdx > stickIdx && i > stickIdx && i <= postPeakIdx) perFramePhase[i] = { ...PHASE_META.re_accel };
+      else if (hasStickingPoint && stickingStartFrame !== null && stickingEndFrame !== null && i >= stickingStartFrame && i <= stickingEndFrame) perFramePhase[i] = { ...PHASE_META.sticking };
+      else perFramePhase[i] = { ...PHASE_META.initial_accel };
+    }
+    if (firstPeakIdx >= 0 && firstPeakIdx < frames.length) {
+      perFramePhase[firstPeakIdx] = { ...PHASE_META.first_peak };
+    }
+    if (hasStickingPoint && stickIdx >= 0 && stickIdx < frames.length) {
+      perFramePhase[stickIdx] = { ...PHASE_META.sticking };
+    }
+
     return {
       repIndex: rep.repIndex,
       hasStickingPoint,
@@ -312,6 +461,7 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
       horizontalDevCm,
       phaseLabel,
       confidence: hasCal ? 'calibrated' : 'relative_only',
+      phases,
     };
   });
 
@@ -324,6 +474,7 @@ export function analyzeStickingPoints(frames, reps, kinematics, calibration = nu
   return {
     byRep,
     allGrindingFrameSet,
+    perFramePhase,
     summary: {
       repsWithSticking: withStick.length,
       avgStickingRomPct: computeMean(withStick.map((r) => r.relativeRomPct)),

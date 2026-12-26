@@ -61,7 +61,49 @@ function scoreNormalizedPatch(gray, width, height, tmpl, cx, cy) {
   const size = tmpl.size;
   const x0 = Math.round(cx) - r;
   const y0 = Math.round(cy) - r;
-  if (x0 < 0 || y0 < 0 || x0 + size > width || y0 + size > height) return -1;
+  if (x0 < 0 || y0 < 0 || x0 + size > width || y0 + size > height) {
+    // Border partial-overlap ZNCC: keep tracking targets whose center slides right up to frame edge
+    if (cx < 0 || cx >= width || cy < 0 || cy >= height) return -1;
+    const dxStart = Math.max(0, -x0);
+    const dyStart = Math.max(0, -y0);
+    const dxEnd = Math.min(size, width - x0);
+    const dyEnd = Math.min(size, height - y0);
+    const spanX = dxEnd - dxStart;
+    const spanY = dyEnd - dyStart;
+    const validN = spanX * spanY;
+    if (validN < Math.floor(size * size * 0.42)) return -1;
+
+    const tData = tmpl.data;
+    let sumG = 0;
+    let sumT = 0;
+    for (let dy = dyStart; dy < dyEnd; dy++) {
+      const rowG = (y0 + dy) * width + x0;
+      const rowT = dy * size;
+      for (let dx = dxStart; dx < dxEnd; dx++) {
+        sumG += gray[rowG + dx];
+        sumT += tData[rowT + dx];
+      }
+    }
+    const meanG = sumG / validN;
+    const meanT = sumT / validN;
+    let num = 0;
+    let sqG = 0;
+    let sqT = 0;
+    for (let dy = dyStart; dy < dyEnd; dy++) {
+      const rowG = (y0 + dy) * width + x0;
+      const rowT = dy * size;
+      for (let dx = dxStart; dx < dxEnd; dx++) {
+        const dg = gray[rowG + dx] - meanG;
+        const dt = tData[rowT + dx] - meanT;
+        num += dg * dt;
+        sqG += dg * dg;
+        sqT += dt * dt;
+      }
+    }
+    if (sqG < 1e-3 || sqT < 1e-6) return -1;
+    if (Math.sqrt(sqG / validN) < Math.max(2.0, tmpl.std * 0.22)) return -1;
+    return num / Math.sqrt(sqG * sqT);
+  }
 
   const n = size * size;
   let sum = 0;
@@ -628,8 +670,12 @@ export class ZNCCTracker {
         predWinY += dy;
       }
     }
-    const localBaseX = Math.max(r, Math.min(bufW - r - 1, Math.round(predWinX - offX)));
-    const localBaseY = Math.max(r, Math.min(bufH - r - 1, Math.round(predWinY - offY)));
+    const minBoundX = offX === 0 ? 0 : r;
+    const maxBoundX = offX + bufW >= fullW ? bufW - 1 : bufW - r - 1;
+    const minBoundY = offY === 0 ? 0 : r;
+    const maxBoundY = offY + bufH >= fullH ? bufH - 1 : bufH - r - 1;
+    const localBaseX = Math.max(minBoundX, Math.min(maxBoundX, Math.round(predWinX - offX)));
+    const localBaseY = Math.max(minBoundY, Math.min(maxBoundY, Math.round(predWinY - offY)));
 
     // Lightweight Lucas-Kanade optical flow proposal (only when prevGray shares same coordinate layout)
     let lkProp = { valid: false, x: null, y: null };
@@ -663,10 +709,10 @@ export class ZNCCTracker {
     // Fast LK short-circuit: when optical flow + local 3px polish locks strongly, skip full grid scan (~10x faster)
     if (!isLost) {
       const seedX = lkProp.valid
-        ? Math.max(r, Math.min(bufW - r - 1, Math.round(lkProp.x)))
+        ? Math.max(minBoundX, Math.min(maxBoundX, Math.round(lkProp.x)))
         : localBaseX;
       const seedY = lkProp.valid
-        ? Math.max(r, Math.min(bufH - r - 1, Math.round(lkProp.y)))
+        ? Math.max(minBoundY, Math.min(maxBoundY, Math.round(lkProp.y)))
         : localBaseY;
       let fastEval = this._scoreCandidate(gray, bufW, bufH, seedX, seedY, true);
       let fx = seedX;
@@ -676,7 +722,7 @@ export class ZNCCTracker {
           for (let dx = -3; dx <= 3; dx++) {
             const cx = seedX + dx;
             const cy = seedY + dy;
-            if (cx < r || cx >= bufW - r || cy < r || cy >= bufH - r) continue;
+            if (cx < minBoundX || cx > maxBoundX || cy < minBoundY || cy > maxBoundY) continue;
             const ev = this._scoreCandidate(gray, bufW, bufH, cx, cy, true);
             if (ev.combined > fastEval.combined) {
               fastEval = ev;
@@ -702,10 +748,10 @@ export class ZNCCTracker {
         : this.searchRadius;
       const coarseStep = isLost ? 4 : 2;
 
-      const minX = Math.max(r, localBaseX - activeRadius);
-      const maxX = Math.min(bufW - r - 1, localBaseX + activeRadius);
-      const minY = Math.max(r, localBaseY - activeRadius);
-      const maxY = Math.min(bufH - r - 1, localBaseY + activeRadius);
+      const minX = Math.max(minBoundX, localBaseX - activeRadius);
+      const maxX = Math.min(maxBoundX, localBaseX + activeRadius);
+      const minY = Math.max(minBoundY, localBaseY - activeRadius);
+      const maxY = Math.min(maxBoundY, localBaseY + activeRadius);
 
       for (let y = minY; y <= maxY; y += coarseStep) {
         for (let x = minX; x <= maxX; x += coarseStep) {
@@ -724,8 +770,8 @@ export class ZNCCTracker {
       }
 
       if (lkProp.valid) {
-        const lx = Math.max(r, Math.min(bufW - r - 1, Math.round(lkProp.x)));
-        const ly = Math.max(r, Math.min(bufH - r - 1, Math.round(lkProp.y)));
+        const lx = Math.max(minBoundX, Math.min(maxBoundX, Math.round(lkProp.x)));
+        const ly = Math.max(minBoundY, Math.min(maxBoundY, Math.round(lkProp.y)));
         const lRes = scoreNormalizedPatch(gray, bufW, bufH, this.anchorTemplate, lx, ly);
         const lAdapt = this.adaptiveTemplate
           ? scoreNormalizedPatch(gray, bufW, bufH, this.adaptiveTemplate, lx, ly)
@@ -742,8 +788,8 @@ export class ZNCCTracker {
       // Periodic full-frame coarse scan every 2 lost frames against ORIGINAL anchor only
       if (isLost && !isSubRoi && this.lostStreak % 2 === 0 && bestScore < this.reacquireThreshold) {
         const scanStep = 6;
-        for (let y = r; y < bufH - r; y += scanStep) {
-          for (let x = r; x < bufW - r; x += scanStep) {
+        for (let y = minBoundY; y <= maxBoundY; y += scanStep) {
+          for (let x = minBoundX; x <= maxBoundX; x += scanStep) {
             const res = scoreNormalizedPatch(gray, bufW, bufH, this.anchorTemplate, x, y);
             if (res > bestScore) {
               bestScore = res;
@@ -766,7 +812,7 @@ export class ZNCCTracker {
         for (let dx = -refineRad; dx <= refineRad; dx++) {
           const cx = refX + dx;
           const cy = refY + dy;
-          if (cx < r || cx >= bufW - r || cy < r || cy >= bufH - r) continue;
+          if (cx < minBoundX || cx > maxBoundX || cy < minBoundY || cy > maxBoundY) continue;
           const ev = this._scoreCandidate(gray, bufW, bufH, cx, cy, !isLost);
           if (ev.combined > bestEval.combined) {
             bestEval = ev;

@@ -786,6 +786,7 @@ export function computeVBTMetrics(frames, reps, calibration = null, loadKg = nul
     const peak90Vel = peakConcentricVel !== null ? peakConcentricVel * 0.9 : null;
     const p90Vel = !isIncomplete && hasCal && !axisRequiredMissing ? percentile(sortedConcVels, 0.9) : null;
     const meanEccentricVel = hasCal && !axisRequiredMissing ? computeMean(eccVels) : null;
+    const peakEccentricVel = hasCal && !axisRequiredMissing && eccVels.length > 0 ? Math.max(...eccVels) : null;
     const peakAcc = !isIncomplete && hasCal && !axisRequiredMissing && concAccs.length > 0 ? Math.max(...concAccs) : null;
     const meanPowerW = hasLoad && meanConcentricVel !== null ? loadKg * G * meanConcentricVel : null;
     const peakPowerW = hasLoad && peakConcentricVel !== null ? loadKg * G * peakConcentricVel : null;
@@ -812,6 +813,7 @@ export function computeVBTMetrics(frames, reps, calibration = null, loadKg = nul
       peak90Vel,
       p90Vel,
       meanEccentricVel,
+      peakEccentricVel,
       peakAcc,
       meanPowerW,
       peakPowerW,

@@ -14,6 +14,7 @@
 
 import { POSE_CONNECTIONS } from '../engines/poseAI.js';
 import { renderBarbellLockedFrame, renderComparisonFrame, resolveLockAnchor } from '../engines/barbellLock.js';
+import { projectBaselineSkeletonToFrame } from '../engines/poseBaseline.js';
 import { fmtDeg, fmtPct, fmtVel } from '../utils/format.js';
 
 export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, state, options = {}) {
@@ -261,6 +262,50 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       targetCtx.restore();
     }
 
+    // 4b. Personal baseline ghost skeleton (Optimal / Actual at matched ROM%)
+    if (overlays.baselinePose && frame?.pose?.valid && analysis?.poseComparison?.available) {
+      const bCps = analysis.poseComparison.baselineCheckpoints;
+      const activeRep = analysis?.vbt?.reps?.find(
+        (r) => resolvedFrameIdx >= r.startFrame && resolvedFrameIdx <= r.endFrame
+      );
+      let romPct = 50;
+      if (activeRep && activeRep.concentricStartFrame !== null && activeRep.concentricEndFrame !== null && activeRep.concentricEndFrame > activeRep.concentricStartFrame) {
+        const span = Math.max(1, activeRep.concentricEndFrame - activeRep.concentricStartFrame);
+        romPct = Math.max(0, Math.min(100, ((resolvedFrameIdx - activeRep.concentricStartFrame) / span) * 100));
+      }
+      const cps = [0, 25, 50, 75, 100];
+      const nearestPct = cps.reduce((a, b) => (Math.abs(b - romPct) < Math.abs(a - romPct) ? b : a), 50);
+      const bCp = bCps?.[nearestPct] ?? bCps?.[String(nearestPct)] ?? Object.values(bCps || {})[0];
+      const proj = projectBaselineSkeletonToFrame(bCp, frame, analysis.exerciseConfig);
+      if (proj) {
+        const GHOST_LINKS = [['shoulder', 'elbow'], ['elbow', 'wrist'], ['shoulder', 'hip'], ['hip', 'knee'], ['knee', 'ankle']];
+        targetCtx.save();
+        targetCtx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
+        targetCtx.lineWidth = 2.0 * uiScale;
+        targetCtx.setLineDash([5 * uiScale, 4 * uiScale]);
+        for (const [ka, kb] of GHOST_LINKS) {
+          if (!proj[ka] || !proj[kb]) continue;
+          targetCtx.beginPath();
+          targetCtx.moveTo(mapX(proj[ka].x), mapY(proj[ka].y));
+          targetCtx.lineTo(mapX(proj[kb].x), mapY(proj[kb].y));
+          targetCtx.stroke();
+        }
+        targetCtx.setLineDash([]);
+        targetCtx.fillStyle = 'rgba(250, 204, 21, 0.90)';
+        for (const pt of Object.values(proj)) {
+          targetCtx.beginPath();
+          targetCtx.arc(mapX(pt.x), mapY(pt.y), 3.0 * uiScale, 0, Math.PI * 2);
+          targetCtx.fill();
+        }
+        const tagPt = proj.shoulder || proj.hip;
+        if (tagPt) {
+          targetCtx.font = `bold ${Math.round(9.5 * uiScale)}px system-ui, sans-serif`;
+          targetCtx.fillText(`기준 자세 (${nearestPct}%)`, mapX(tagPt.x) - 34 * uiScale, mapY(tagPt.y) - 10 * uiScale);
+        }
+        targetCtx.restore();
+      }
+    }
+
     // 5. Joint angles overlay (Sky Blue) — region-specific & gated on pose.valid
     if (overlays.jointAngles && frame?.pose?.valid && frame?.pose?.joints && frame?.pose?.angles) {
       const { joints, angles } = frame.pose;
@@ -290,7 +335,7 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       targetCtx.restore();
     }
 
-    // 6. Tracked target reticle (ONLY at current frame's plate center) OR pre-analysis pin
+    // 6. Tracked target reticle + optional LIFT-style corner-bracket plate box
     if (frame) {
       if (frame.tracked && Number.isFinite(frame.rawX) && Number.isFinite(frame.rawY)) {
         const tx = mapX(frame.rawX);
@@ -303,6 +348,46 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
         if (frame.isGrinding && overlays.sticking !== false) color = '#ef4444';
 
         targetCtx.save();
+        // Optional corner-bracket plate detection box + circular perimeter
+        if (overlays.plateBox !== false) {
+          const calDiamPx = analysis?.calibration?.diameterPx ?? state.calibration?.diameterPx;
+          const plateRad = Number.isFinite(calDiamPx) && calDiamPx > 8
+            ? (calDiamPx / 2) * sx * (lockEnabled ? (state.lockZoom ?? 1.15) : 1)
+            : 28 * uiScale;
+          const boxHalf = Math.min(Math.max(20 * uiScale, plateRad * 1.06), Math.min(width, height) * 0.28);
+          const corner = Math.max(7 * uiScale, boxHalf * 0.28);
+
+          targetCtx.strokeStyle = isSticking ? 'rgba(239,68,68,0.75)' : isLowConf ? 'rgba(250,204,21,0.72)' : 'rgba(248,250,252,0.78)';
+          targetCtx.lineWidth = 1.6 * uiScale;
+          // Outer plate circle
+          targetCtx.setLineDash([4 * uiScale, 3 * uiScale]);
+          targetCtx.beginPath();
+          targetCtx.arc(tx, ty, Math.min(boxHalf * 0.94, plateRad), 0, Math.PI * 2);
+          targetCtx.stroke();
+          targetCtx.setLineDash([]);
+          // 4 corner brackets
+          const xL = tx - boxHalf; const xR = tx + boxHalf;
+          const yT = ty - boxHalf; const yB = ty + boxHalf;
+          targetCtx.beginPath();
+          targetCtx.moveTo(xL, yT + corner); targetCtx.lineTo(xL, yT); targetCtx.lineTo(xL + corner, yT);
+          targetCtx.moveTo(xR - corner, yT); targetCtx.lineTo(xR, yT); targetCtx.lineTo(xR, yT + corner);
+          targetCtx.moveTo(xL, yB - corner); targetCtx.lineTo(xL, yB); targetCtx.lineTo(xL + corner, yB);
+          targetCtx.moveTo(xR - corner, yB); targetCtx.lineTo(xR, yB); targetCtx.lineTo(xR, yB - corner);
+          targetCtx.stroke();
+          if (Number.isFinite(frame.confidence)) {
+            const confTxt = `${Math.round(frame.confidence * 100)}%`;
+            const cFont = Math.round(9 * uiScale);
+            targetCtx.font = `bold ${cFont}px ui-monospace, monospace`;
+            const cw = targetCtx.measureText(confTxt).width + 6 * uiScale;
+            const bx = Math.max(2, Math.min(width - cw - 2, xL));
+            const by = Math.max(2, yT - cFont - 5 * uiScale);
+            targetCtx.fillStyle = 'rgba(9,12,16,0.78)';
+            targetCtx.fillRect(bx, by, cw, cFont + 4 * uiScale);
+            targetCtx.fillStyle = color;
+            targetCtx.fillText(confTxt, bx + 3 * uiScale, by + cFont + 1 * uiScale);
+          }
+        }
+
         if (isSticking) {
           targetCtx.strokeStyle = 'rgba(239, 68, 68, 0.55)';
           targetCtx.lineWidth = 3.2 * uiScale;
@@ -337,7 +422,8 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
           (r) => resolvedFrameIdx >= r.startFrame && resolvedFrameIdx <= r.endFrame
         );
         if (activeRep || isSticking) {
-          const phaseTxt = isSticking ? '스티킹' : (isEcc ? '하강' : '상승');
+          const lp = frame.liftPhase?.labelKo;
+          const phaseTxt = isSticking ? '스티킹' : (lp && lp !== '대기' ? lp : (isEcc ? '하강' : '상승'));
           const repLabel = activeRep ? `${activeRep.repIndex}회 ${phaseTxt}` : '스티킹';
           const badgeFont = Math.round(10 * uiScale);
           targetCtx.font = `bold ${badgeFont}px system-ui, sans-serif`;
@@ -506,10 +592,12 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       const vbt = analysis.vbt?.summary || {};
       const err = analysis.barpath?.overall?.errorRatePct;
       const curVel = frame?.vyMs;
+      const accTxt = Number.isFinite(frame?.accMs2) ? `${frame.accMs2 >= 0 ? '+' : ''}${frame.accMs2.toFixed(1)}m/s²` : '—';
+      const phaseTxt = frame?.liftPhase?.labelKo && frame.liftPhase.labelKo !== '대기' ? ` · ${frame.liftPhase.labelKo}` : '';
       const lines = [
-        `${analysis.exerciseConfig?.nameEn || ''} ${state.loadKg ? `${state.loadKg} KG` : ''}`.trim(),
-        `속도 ${fmtVel(curVel)} · 평균 ${fmtVel(vbt.meanConcentricVel, false)}`,
-        `반복 ${vbt.totalReps ?? '—'} · 속도손실 ${fmtPct(vbt.velocityLossPct)} · 오차 ${fmtPct(err)}`,
+        `${analysis.exerciseConfig?.nameEn || ''} ${state.loadKg ? `${state.loadKg} KG` : ''}${phaseTxt}`.trim(),
+        `속도 ${fmtVel(curVel)} · 가속 ${accTxt}`,
+        `평균 ${fmtVel(vbt.meanConcentricVel, false)} · 손실 ${fmtPct(vbt.velocityLossPct)} · 오차 ${fmtPct(err)}`,
       ];
       if (frame && !frame.tracked) lines.push('⚠ 추적 손실 구간');
       if (frame?.isGrinding && overlays.sticking !== false) lines.push('● 스티킹 / 그라인딩 감지');

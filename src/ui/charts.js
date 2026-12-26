@@ -15,6 +15,7 @@ export function renderSyncChartSVG(container, analysis, currentFrameIdx, options
     showElbow = false,
     showShoulder = false,
     showForearm = false,
+    showAccel = false,
     zoomStartFrac = 0,
     zoomEndFrac = 1,
     onSelectFrame = () => {},
@@ -53,6 +54,9 @@ export function renderSyncChartSVG(container, analysis, currentFrameIdx, options
   const vSpan = Math.max(0.2, vMax - vMin);
   const yVel = (v) => pad.top + ih - ((v - vMin) / vSpan) * ih;
   const yAng = (a) => pad.top + ih - ((Math.max(0, Math.min(180, a))) / 180) * ih;
+  const accs = activeFrames.map((f) => f.accMs2).filter((v) => typeof v === 'number' && Number.isFinite(v));
+  const aAbsMax = Math.max(2.0, ...accs.map((v) => Math.abs(v)));
+  const yAcc = (a) => pad.top + ih - ((Math.max(-aAbsMax, Math.min(aAbsMax, a)) + aAbsMax) / (2 * aAbsMax)) * ih;
 
   // Build piecewise SVG paths preserving null/lost gaps
   const buildPath = (getter, yFn) => {
@@ -73,6 +77,7 @@ export function renderSyncChartSVG(container, analysis, currentFrameIdx, options
   };
 
   const velPath = buildPath((f) => (f.tracked ? f[velKey] : null), yVel);
+  const accPath = showAccel && hasCal ? buildPath((f) => (f.tracked ? f.accMs2 : null), yAcc) : '';
   const kneePath = showKnee ? buildPath((f) => f.pose?.valid ? (f.pose?.angles?.knee ?? null) : null, yAng) : '';
   const hipPath = showHip ? buildPath((f) => f.pose?.valid ? (f.pose?.angles?.hip ?? null) : null, yAng) : '';
   const trunkPath = showTrunk ? buildPath((f) => f.pose?.valid ? (f.pose?.angles?.trunkLean ?? null) : null, yAng) : '';
@@ -117,9 +122,15 @@ export function renderSyncChartSVG(container, analysis, currentFrameIdx, options
     lostRects += `<rect x="${sx.toFixed(1)}" y="${pad.top}" width="${Math.max(2, ex - sx).toFixed(1)}" height="${ih}" fill="rgba(239,68,68,0.40)" />`;
   }
 
-  // Sticking markers
+  // Sticking & 1st-peak markers
   let stickDots = '';
   for (const r of analysis.sticking?.byRep || []) {
+    if (r.phases?.firstPeak && r.phases.firstPeak.frameIndex !== null && frames[r.phases.firstPeak.frameIndex]?.[velKey] !== null) {
+      const pt = frames[r.phases.firstPeak.frameIndex].time;
+      if (pt >= t0 && pt <= t1) {
+        stickDots += `<circle cx="${xAt(pt).toFixed(1)}" cy="${yVel(frames[r.phases.firstPeak.frameIndex][velKey]).toFixed(1)}" r="3.4" fill="#4ade80" stroke="#090c10" stroke-width="1" />`;
+      }
+    }
     if (r.hasStickingPoint && r.frameIndex !== null && frames[r.frameIndex]?.[velKey] !== null) {
       const st = frames[r.frameIndex].time;
       if (st < t0 || st > t1) continue;
@@ -146,7 +157,7 @@ export function renderSyncChartSVG(container, analysis, currentFrameIdx, options
       <text x="${pad.left - 6}" y="${zeroY}" fill="#94a3b8" font-size="10" text-anchor="end">0</text>
       <text x="${pad.left - 6}" y="${H - pad.bottom}" fill="#94a3b8" font-size="10" text-anchor="end">${vMin.toFixed(hasCal ? 2 : 0)}</text>
       <text x="${pad.left - 6}" y="${pad.top - 7}" fill="#22c55e" font-size="10" text-anchor="end">${hasCal ? 'm/s' : 'px/s'}</text>
-      <text x="${pad.left + 4}" y="${pad.top - 7}" fill="#94a3b8" font-size="9.5">상승(초록) · 하강(파랑) · 그라인딩/손실(빨강)</text>
+      <text x="${pad.left + 4}" y="${pad.top - 7}" fill="#94a3b8" font-size="9.5">상승(초록) · 하강(파랑) · 스티킹/손실(빨강)${accPath ? ' · 가속(주황)' : ''}</text>
       <text x="${W - pad.right + 6}" y="${pad.top + 8}" fill="#38bdf8" font-size="9.5">180°</text>
       <text x="${W - pad.right + 6}" y="${pad.top + ih / 2}" fill="#38bdf8" font-size="9.5">90°</text>
       <text x="${W - pad.right + 6}" y="${H - pad.bottom}" fill="#38bdf8" font-size="9.5">0°</text>
@@ -157,6 +168,7 @@ export function renderSyncChartSVG(container, analysis, currentFrameIdx, options
       ${elbowPath ? `<path d="${elbowPath}" fill="none" stroke="#38bdf8" stroke-width="1.6" opacity="0.90"/>` : ''}
       ${shoulderPath ? `<path d="${shoulderPath}" fill="none" stroke="#facc15" stroke-width="1.5" opacity="0.85" stroke-dasharray="4 2"/>` : ''}
       ${forearmPath ? `<path d="${forearmPath}" fill="none" stroke="#a78bfa" stroke-width="1.4" opacity="0.82" stroke-dasharray="2 2"/>` : ''}
+      ${accPath ? `<path d="${accPath}" fill="none" stroke="#fb923c" stroke-width="1.4" opacity="0.82" stroke-dasharray="3 3"/>` : ''}
       <path d="${velPath}" fill="none" stroke="#22c55e" stroke-width="2.2" stroke-linejoin="round"/>
       ${stickDots}
       ${curX !== null ? `<line x1="${curX}" y1="${pad.top}" x2="${curX}" y2="${H - pad.bottom}" stroke="#f3f4f6" stroke-width="1.5"/>` : ''}
@@ -379,4 +391,129 @@ export function renderLVScatterSVG(container, lvProfile) {
       <text x="${W - pad.right}" y="${H - 8}" fill="#71717a" font-size="10" text-anchor="end">${Math.round(maxX)} kg</text>
     </svg>
   `;
+}
+
+export function renderRepVelocityBarSVG(container, analysis, { onSelectRep = null } = {}) {
+  if (!container) return;
+  const reps = (analysis?.vbt?.reps || []).filter((r) => !r.isIncomplete && (Number.isFinite(r.peakConcentricVel) || Number.isFinite(r.meanConcentricVel)));
+  if (reps.length === 0) {
+    container.innerHTML = `<div class="disclaimer-note">거리 보정 완료된 유효 반복이 있으면 반복별 최대·평균 속도 막대 그래프가 표시됩니다.</div>`;
+    return;
+  }
+
+  const W = 540;
+  const H = 178;
+  const pad = { top: 22, right: 16, bottom: 28, left: 40 };
+  const iw = W - pad.left - pad.right;
+  const ih = H - pad.top - pad.bottom;
+  const maxV = Math.max(0.5, ...reps.map((r) => Math.max(r.peakConcentricVel || 0, r.meanConcentricVel || 0))) * 1.18;
+  const yAt = (v) => pad.top + ih - (Math.max(0, v) / maxV) * ih;
+  const slotW = iw / reps.length;
+  const barW = Math.min(26, Math.max(8, slotW * 0.28));
+
+  let bars = '';
+  reps.forEach((r, idx) => {
+    const cx = pad.left + slotW * (idx + 0.5);
+    const mv = r.meanConcentricVel ?? 0;
+    const pv = r.peakConcentricVel ?? 0;
+    const my = yAt(mv);
+    const py = yAt(pv);
+    const origIdx = (analysis?.vbt?.reps || []).indexOf(r);
+    bars += `
+      <g class="rep-bar-group" data-bar-rep="${origIdx}" style="cursor:${onSelectRep ? 'pointer' : 'default'}">
+        <rect x="${(cx - barW - 2).toFixed(1)}" y="${my.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2, pad.top + ih - my).toFixed(1)}" fill="#22c55e" rx="3"/>
+        <text x="${(cx - barW / 2 - 2).toFixed(1)}" y="${(my - 4).toFixed(1)}" fill="#86efac" font-size="9" text-anchor="middle">${mv.toFixed(2)}</text>
+        <rect x="${(cx + 2).toFixed(1)}" y="${py.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2, pad.top + ih - py).toFixed(1)}" fill="#38bdf8" rx="3"/>
+        <text x="${(cx + barW / 2 + 2).toFixed(1)}" y="${(py - 4).toFixed(1)}" fill="#7dd3fc" font-size="9" text-anchor="middle">${pv.toFixed(2)}</text>
+        <text x="${cx.toFixed(1)}" y="${H - 9}" fill="#cbd5e1" font-size="10" text-anchor="middle">${r.repIndex}회</text>
+      </g>
+    `;
+  });
+
+  container.innerHTML = `
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="반복별 평균 및 최대 속도 막대 그래프">
+      <rect width="${W}" height="${H}" fill="#0d121a" rx="6"/>
+      <line x1="${pad.left}" y1="${pad.top}" x2="${pad.left}" y2="${H - pad.bottom}" stroke="#1f2937"/>
+      <line x1="${pad.left}" y1="${H - pad.bottom}" x2="${W - pad.right}" y2="${H - pad.bottom}" stroke="#1f2937"/>
+      <text x="${pad.left - 5}" y="${pad.top + 8}" fill="#71717a" font-size="9.5" text-anchor="end">${maxV.toFixed(2)}</text>
+      <text x="${pad.left - 5}" y="${H - pad.bottom}" fill="#71717a" font-size="9.5" text-anchor="end">0.00</text>
+      <rect x="${pad.left + 6}" y="7" width="8" height="8" fill="#22c55e" rx="1.5"/>
+      <text x="${pad.left + 17}" y="14" fill="#94a3b8" font-size="9.5">평균 상승속도 (m/s)</text>
+      <rect x="${pad.left + 118}" y="7" width="8" height="8" fill="#38bdf8" rx="1.5"/>
+      <text x="${pad.left + 129}" y="14" fill="#94a3b8" font-size="9.5">최대 속도 (Peak V)</text>
+      ${bars}
+    </svg>
+  `;
+
+  if (onSelectRep) {
+    container.querySelectorAll('[data-bar-rep]').forEach((el) => {
+      el.addEventListener('click', () => onSelectRep(Number(el.dataset.barRep)));
+    });
+  }
+}
+
+export function renderMiniSparklineSVG(container, analysis, currentFrameIdx, { onSelectFrame = null } = {}) {
+  if (!container) return;
+  const frames = analysis?.frames || [];
+  if (frames.length < 2) {
+    container.innerHTML = '';
+    return;
+  }
+  const hasCal = Boolean(analysis.calibration?.mmPerPx);
+  const key = hasCal ? 'vyMs' : 'vyPxS';
+  const vals = frames.map((f) => (f.tracked ? f[key] : null)).filter((v) => Number.isFinite(v));
+  const vMin = vals.length ? Math.min(-0.1, ...vals) : -1;
+  const vMax = vals.length ? Math.max(0.4, ...vals) : 1;
+  const vSpan = Math.max(0.2, vMax - vMin);
+  const t0 = frames[0].time ?? 0;
+  const tSpan = Math.max(0.1, (frames[frames.length - 1].time ?? 1) - t0);
+
+  const W = 360;
+  const H = 50;
+  const padX = 4;
+  const padY = 5;
+  const xAt = (t) => padX + ((t - t0) / tSpan) * (W - padX * 2);
+  const yAt = (v) => padY + (H - padY * 2) - ((v - vMin) / vSpan) * (H - padY * 2);
+
+  let d = '';
+  let pen = false;
+  let grind = '';
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    if (f.isGrinding) {
+      grind += `<rect x="${xAt(f.time).toFixed(1)}" y="0" width="${Math.max(2, W / frames.length).toFixed(1)}" height="${H}" fill="rgba(239,68,68,0.28)"/>`;
+    }
+    if (!f.tracked || !Number.isFinite(f[key])) { pen = false; continue; }
+    d += `${pen ? 'L' : 'M'}${xAt(f.time).toFixed(1)},${yAt(f[key]).toFixed(1)} `;
+    pen = true;
+  }
+  const curT = frames[Math.min(frames.length - 1, Math.max(0, currentFrameIdx))]?.time ?? t0;
+  const curX = xAt(curT).toFixed(1);
+  const zeroY = yAt(0).toFixed(1);
+
+  container.innerHTML = `
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="속도 및 스티킹 미니 타임라인">
+      <rect width="${W}" height="${H}" fill="#0d121a" rx="5"/>
+      ${grind}
+      <line x1="0" y1="${zeroY}" x2="${W}" y2="${zeroY}" stroke="#334155" stroke-dasharray="3 3" stroke-width="0.8"/>
+      <path d="${d}" fill="none" stroke="#22c55e" stroke-width="1.6" stroke-linejoin="round"/>
+      <line x1="${curX}" y1="0" x2="${curX}" y2="${H}" stroke="#f8fafc" stroke-width="1.4"/>
+    </svg>
+  `;
+
+  if (onSelectFrame) {
+    const svg = container.querySelector('svg');
+    svg?.addEventListener('pointerdown', (e) => {
+      const r = svg.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+      const targetT = t0 + ratio * tSpan;
+      let bestIdx = 0;
+      let bestDiff = Infinity;
+      for (let i = 0; i < frames.length; i++) {
+        const diff = Math.abs((frames[i].time ?? 0) - targetT);
+        if (diff < bestDiff) { bestDiff = diff; bestIdx = i; }
+      }
+      onSelectFrame(bestIdx);
+    });
+  }
 }
