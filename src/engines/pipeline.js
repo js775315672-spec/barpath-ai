@@ -16,7 +16,7 @@ import { analyzeBarPath } from './barpath.js';
 import { computeKinematics, computeVBTMetrics, estimateRailAxisFromTrajectory, segmentReps } from './vbt.js';
 import { analyzeBiomechanics } from './biomechanics.js';
 import { analyzeStickingPoints } from './stickingPoint.js';
-import { summarizeLostSegments, summarizeTrackerDiagnostics } from './tracker.js';
+import { filterBarbellTeleportOutliers, summarizeLostSegments, summarizeTrackerDiagnostics } from './tracker.js';
 import { recommendNextSet } from './recommender.js';
 import { evaluateLearningEligibility } from './personalLearning.js';
 import { comparePoseToBaseline, extractRepPoseProfiles } from './poseBaseline.js';
@@ -180,6 +180,9 @@ export function runPostProcessing(rawFrames, options = {}) {
     };
   });
 
+  // Post-tracking anti-teleport filter: demote physically impossible jumps before rail/VBT/barpath math
+  const teleportFilter = filterBarbellTeleportOutliers(frames, width, height);
+
   // Auto-detect linear rail axis via PCA when machine lift lacks manual railAxis
   let railAxisAutoDetected = false;
   if (autoDetectRailAxis && exerciseConfig.requiresRailAxis && !effectiveRailAxis) {
@@ -214,7 +217,15 @@ export function runPostProcessing(rawFrames, options = {}) {
   poseSummary.interpolatedPoseFrames = poseInterp.interpolatedFrames;
 
   const lostSummary = summarizeLostSegments(frames);
-  const resolvedTrackerDiag = trackerDiagnostics || summarizeTrackerDiagnostics(frames);
+  const baseDiag = trackerDiagnostics ? { ...trackerDiagnostics } : summarizeTrackerDiagnostics(frames);
+  const resolvedTrackerDiag = {
+    ...baseDiag,
+    failureStages: {
+      ...(baseDiag.failureStages || {}),
+      teleport_rejected: Math.max(baseDiag.failureStages?.teleport_rejected || 0, teleportFilter.rejectedCount),
+    },
+    teleportRejectedFrames: teleportFilter.rejectedCount,
+  };
 
   const kinematics = computeKinematics(frames, effectiveCalibration, { railAxis: effectiveRailAxis });
 
@@ -231,6 +242,7 @@ export function runPostProcessing(rawFrames, options = {}) {
   );
 
   const barpath = analyzeBarPath(frames, vbt.reps, effectiveCalibration, { railAxis: effectiveRailAxis });
+  barpath.teleportRejectedFrames = teleportFilter.rejectedCount;
 
   const biomechanics = analyzeBiomechanics(frames, vbt.reps, effectiveCalibration, loadKg, {
     tiltDeg,

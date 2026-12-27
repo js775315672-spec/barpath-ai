@@ -143,6 +143,7 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
         const cx = mapX(curr.rawX ?? curr.x);
         const cy = mapY(curr.rawY ?? curr.y);
         if (!Number.isFinite(px) || !Number.isFinite(cx)) return;
+        if (Math.hypot(cx - px, cy - py) > Math.max(60, 0.15 * Math.hypot(width, height))) return;
 
         const isGrind = overlays.sticking && (curr.isGrinding || prev.isGrinding);
         const isLowConf = (curr.confidence ?? 1) < 0.72 || (prev.confidence ?? 1) < 0.72;
@@ -630,7 +631,12 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
     // 10. Live instrument HUD badge (configurable position & opacity; ALWAYS uses real physical velocity!)
     if (overlays.hud && analysis) {
       const vbt = analysis.vbt?.summary || {};
-      const err = analysis.barpath?.overall?.errorRatePct;
+      const totalF = analysis.frames?.length || 0;
+      const trackedF = analysis.lostSummary
+        ? Math.max(0, totalF - (analysis.lostSummary.lostFrameCount || 0))
+        : (analysis.frames?.filter((f) => f?.tracked).length || 0);
+      const trackedPct = totalF > 0 ? trackedF / totalF : 1;
+      const err = trackedPct < 0.35 ? null : analysis.barpath?.overall?.errorRatePct;
       const curVel = frame?.vyMs;
       const accTxt = Number.isFinite(frame?.accMs2) ? `${frame.accMs2 >= 0 ? '+' : ''}${frame.accMs2.toFixed(1)}m/s²` : '—';
       const phaseTxt = frame?.liftPhase?.labelKo && frame.liftPhase.labelKo !== '대기' ? ` · ${frame.liftPhase.labelKo}` : '';
@@ -640,6 +646,9 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
         `평균 ${fmtVel(vbt.meanConcentricVel, false)} · 손실 ${fmtPct(vbt.velocityLossPct)} · 오차 ${fmtPct(err)}`,
       ];
       if (frame && !frame.tracked) lines.push('⚠ 추적 손실 구간');
+      if (trackedPct < 0.50 || (frame?.tracked && (frame.confidence ?? 1) < 0.70)) {
+        lines.push('⚠ 추적 신뢰도 낮음 (원판 재지정 권장)');
+      }
       if (frame?.isGrinding && overlays.sticking !== false) lines.push('● 스티킹 / 그라인딩 감지');
 
       targetCtx.save();
@@ -663,8 +672,9 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       targetCtx.strokeRect(hudX, hudY, boxW, boxH);
       lines.forEach((ln, idx) => {
         targetCtx.font = idx === 0 ? `bold ${fontPx}px ui-monospace, monospace` : `${fontPx}px ui-monospace, monospace`;
+        const isWarn = ln.includes('신뢰도 낮음');
         const isAlert = ln.includes('추적 손실') || ln.includes('스티킹') || ln.includes('그라인딩');
-        targetCtx.fillStyle = isAlert ? '#ef4444' : idx === 0 ? '#22c55e' : '#f3f4f6';
+        targetCtx.fillStyle = isWarn ? '#facc15' : isAlert ? '#ef4444' : idx === 0 ? '#22c55e' : '#f3f4f6';
         targetCtx.fillText(ln, hudX + padX, hudY + padY + fontPx + idx * lineH);
       });
       if (lockEnabled) {

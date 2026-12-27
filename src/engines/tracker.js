@@ -383,6 +383,66 @@ export function refinePlateCenter(gray, width, height, cx, cy, ringRadius = 14) 
   return { x: bestX, y: bestY, shifted };
 }
 
+function extractDownsampledPatch(gray, width, height, cx, cy, halfRadius) {
+  const step = 2;
+  const side = Math.floor(halfRadius / step) * 2 + 1; // samples -half..+half by 2
+  const r2 = Math.floor(halfRadius / step) * step;
+  if (cx - r2 < 0 || cx + r2 >= width || cy - r2 < 0 || cy + r2 >= height) return null;
+  const data = new Float32Array(side * side);
+  let sum = 0;
+  let k = 0;
+  for (let dy = -r2; dy <= r2; dy += step) {
+    const row = (cy + dy) * width;
+    for (let dx = -r2; dx <= r2; dx += step) {
+      const v = gray[row + cx + dx];
+      data[k++] = v;
+      sum += v;
+    }
+  }
+  const mean = sum / k;
+  let sq = 0;
+  for (let i = 0; i < k; i++) {
+    const d = data[i] - mean;
+    data[i] = d;
+    sq += d * d;
+  }
+  const std = Math.sqrt(sq / k);
+  if (std < 4.0) return null;
+  const norm = Math.sqrt(sq);
+  for (let i = 0; i < k; i++) data[i] /= norm;
+  return { data, r2, step, side, std };
+}
+
+function scoreDownsampledPatch(gray, width, height, tmpl, cx, cy) {
+  if (!tmpl) return null;
+  const { data, r2, step } = tmpl;
+  if (cx - r2 < 0 || cx + r2 >= width || cy - r2 < 0 || cy + r2 >= height) return null;
+  const n = data.length;
+  let sum = 0;
+  let k = 0;
+  for (let dy = -r2; dy <= r2; dy += step) {
+    const row = (cy + dy) * width;
+    for (let dx = -r2; dx <= r2; dx += step) {
+      sum += gray[row + cx + dx];
+      k++;
+    }
+  }
+  const mean = sum / n;
+  let dot = 0;
+  let sq = 0;
+  k = 0;
+  for (let dy = -r2; dy <= r2; dy += step) {
+    const row = (cy + dy) * width;
+    for (let dx = -r2; dx <= r2; dx += step) {
+      const v = gray[row + cx + dx] - mean;
+      dot += v * data[k++];
+      sq += v * v;
+    }
+  }
+  if (sq < n * 9) return 0; // flat background patch
+  return dot / Math.sqrt(sq);
+}
+
 export class ZNCCTracker {
   constructor(options = {}) {
     this.patchRadius = options.patchRadius ?? 18;
@@ -395,6 +455,8 @@ export class ZNCCTracker {
     this.anchorTemplate = null;
     this.adaptiveTemplate = null;
     this.anchorRadial = null;
+    this.contextTemplate = null;
+    this.pendingReacquire = null;
     this.satellites = [];
     this.kalman = new Kalman2D();
     this.prevGray = null;
@@ -436,6 +498,8 @@ export class ZNCCTracker {
     this.anchorTemplate = null;
     this.adaptiveTemplate = null;
     this.anchorRadial = null;
+    this.contextTemplate = null;
+    this.pendingReacquire = null;
     this.plateModel = null;
     this.satellites = [];
     this.prevGray = null;
@@ -478,6 +542,7 @@ export class ZNCCTracker {
     this.anchorTemplate = patch;
     this.adaptiveTemplate = { ...patch, data: new Float32Array(patch.data) };
     this.anchorRadial = extractRadialDescriptor(gray, width, height, winCx, winCy, effR);
+    this.contextTemplate = extractDownsampledPatch(gray, width, height, winCx, winCy, effR * 2);
 
     // Build geometric plate ellipse model for hybrid identity re-detection
     if (this.hybridMode) {
@@ -610,6 +675,7 @@ export class ZNCCTracker {
     this.velX = 0;
     this.velY = 0;
     this.lostStreak = 0;
+    this.pendingReacquire = null;
   }
 
   getRecommendedROI(fullW, fullH) {
@@ -684,6 +750,7 @@ export class ZNCCTracker {
   _trackInternal(gray, bufW, bufH, offX, offY, fullW, fullH, frameIdx, isSubRoi) {
     const r = this.effectivePatchRadius || this.patchRadius;
     const isLost = this.lostStreak > 0;
+    const diag = Math.hypot(fullW, fullH);
 
     // Kalman constant-velocity prediction on template window center
     let predWinX = this.lastWinX ?? (fullW / 2);
@@ -770,8 +837,12 @@ export class ZNCCTracker {
     }
 
     if (!fastAccepted) {
+      const reacqRadius = Math.min(
+        Math.max(fullW, fullH) * 0.26,
+        this.searchRadius * (1.45 + Math.min(5, this.lostStreak) * 0.25)
+      );
       const activeRadius = isLost
-        ? Math.min(Math.round(this.searchRadius * 2.2), Math.max(bufW, bufH))
+        ? Math.round(Math.min(reacqRadius, Math.max(bufW, bufH)))
         : this.searchRadius;
       const coarseStep = isLost ? 4 : 2;
 
@@ -812,11 +883,17 @@ export class ZNCCTracker {
         }
       }
 
-      // Periodic full-frame coarse scan every 2 lost frames against ORIGINAL anchor only
+      // Bounded expanding reacquire scan every 2 lost frames against ORIGINAL anchor only (no unbounded full-frame teleport)
       if (isLost && !isSubRoi && this.lostStreak % 2 === 0 && bestScore < this.reacquireThreshold) {
         const scanStep = 6;
-        for (let y = minBoundY; y <= maxBoundY; y += scanStep) {
-          for (let x = minBoundX; x <= maxBoundX; x += scanStep) {
+        const winRefX = this.lastWinX ?? this.anchorWinX ?? (localBaseX + offX);
+        const winRefY = this.lastWinY ?? this.anchorWinY ?? (localBaseY + offY);
+        const expX0 = Math.max(minBoundX, Math.round(winRefX - offX - reacqRadius));
+        const expX1 = Math.min(maxBoundX, Math.round(winRefX - offX + reacqRadius));
+        const expY0 = Math.max(minBoundY, Math.round(winRefY - offY - reacqRadius));
+        const expY1 = Math.min(maxBoundY, Math.round(winRefY - offY + reacqRadius));
+        for (let y = expY0; y <= expY1; y += scanStep) {
+          for (let x = expX0; x <= expX1; x += scanStep) {
             const res = scoreNormalizedPatch(gray, bufW, bufH, this.anchorTemplate, x, y);
             if (res > bestScore) {
               bestScore = res;
@@ -859,9 +936,32 @@ export class ZNCCTracker {
       confidence = 0.78 * bestEval.combined + 0.22 * satScore;
     }
 
+    const candGlobalX = finalX + offX;
+    const candGlobalY = finalY + offY;
+    const maxStepPx = Math.max(this.searchRadius * 1.15, diag * 0.09);
+    const stepFromLast = (this.lastWinX !== null && this.lastWinY !== null)
+      ? Math.hypot(candGlobalX - this.lastWinX, candGlobalY - this.lastWinY)
+      : 0;
+    const spatialStepFail = !isLost && stepFromLast > maxStepPx && bestAnchor < 0.85;
+    const corridorRefX = this.anchorWinX ?? this.anchorX;
+    const corridorFail =
+      isLost &&
+      corridorRefX !== null &&
+      Math.abs(candGlobalX - corridorRefX) > fullW * 0.30 &&
+      !(bestAnchor >= 0.84 && bestRadial >= 0.80);
+
+    let contextMismatch = false;
+    if (this.contextTemplate && (isLost || confidence < 0.78)) {
+      const ctxScore = scoreDownsampledPatch(gray, bufW, bufH, this.contextTemplate, finalX, finalY);
+      if (ctxScore !== null && ctxScore < 0.32 && bestAnchor < 0.84) {
+        contextMismatch = true;
+      }
+    }
+
     const requiredThreshold = isLost ? this.reacquireThreshold : this.confidenceThreshold;
     const passesAnchorCheck = isLost ? bestAnchor >= Math.max(0.55, this.reacquireThreshold - 0.12) : bestAnchor >= 0.36;
-    const weakMatch = !passesAnchorCheck || confidence < Math.max(requiredThreshold, this.confidenceThreshold + 0.14);
+    const passesZncc = passesAnchorCheck && !spatialStepFail && !corridorFail && !contextMismatch && confidence >= requiredThreshold;
+    const weakMatch = !passesZncc || confidence < Math.max(requiredThreshold, this.confidenceThreshold + 0.14);
 
     // Hybrid Plate-Identity Re-Detection (Method D): runs ONLY when fast ZNCC+LK weakens or loses track
     let hybridEllipseHit = null;
@@ -870,8 +970,8 @@ export class ZNCCTracker {
       const basePredX = Math.max(0, Math.min(fullW - 1, predWinX - offX + this.anchorOffsetX));
       const basePredY = Math.max(0, Math.min(fullH - 1, predWinY - offY + this.anchorOffsetY));
       const sRad = isLost
-        ? Math.min(Math.round(this.searchRadius * 2.5), Math.max(bufW, bufH))
-        : Math.min(Math.round(this.searchRadius * 1.35), Math.max(bufW, bufH));
+        ? Math.min(Math.round(this.searchRadius * 1.85), Math.round(diag * 0.16), Math.max(bufW, bufH))
+        : Math.min(Math.round(this.searchRadius * 1.35), Math.round(diag * 0.16), Math.max(bufW, bufH));
       const searchBox = {
         x0: Math.max(0, Math.floor(basePredX - sRad)),
         y0: Math.max(0, Math.floor(basePredY - sRad)),
@@ -884,16 +984,19 @@ export class ZNCCTracker {
         searchBox,
         maxCandidates: 4,
       });
-      const maxJumpPx = isLost ? Math.max(this.searchRadius * 3.0, Math.hypot(pm.rx, pm.ry) * 2.6) : this.searchRadius * 1.5;
+      const maxJumpPx = Math.min(this.searchRadius * 1.85, diag * 0.16);
       const modelRad = Math.max(r, Math.round((pm.rx + pm.ry) * 0.5));
       let bestHybrid = null;
       for (const cand of cands) {
-        if (cand.rimConsensus < 0.42) continue;
+        if (cand.rimConsensus < 0.48) continue;
         const dist = Math.hypot(cand.x - basePredX, cand.y - basePredY);
         if (dist > maxJumpPx) continue;
         const candRad = extractRadialDescriptor(gray, bufW, bufH, cand.x, cand.y, Math.min(modelRad, Math.floor(Math.min(bufW, bufH) * 0.45)));
         const radSim = pm.radialDesc ? compareRadialDescriptors(pm.radialDesc, candRad) : 0.6;
-        if (radSim < 0.55) continue;
+        if (radSim < 0.62) continue;
+        if (isLost && this.anchorX !== null && Math.abs(cand.x + offX - this.anchorX) > fullW * 0.30 && !(radSim >= 0.80 && cand.score >= 0.84)) {
+          continue;
+        }
         // Motion-continuity + rim + radial identity fused score (prevents jumping to distant rack plates)
         const contBonus = Math.max(0, 1 - dist / Math.max(24, maxJumpPx));
         const hScore = 0.45 * cand.score + 0.35 * radSim + 0.20 * contBonus;
@@ -901,15 +1004,15 @@ export class ZNCCTracker {
           bestHybrid = { ...cand, radSim, hScore };
         }
       }
-      if (bestHybrid && bestHybrid.hScore >= (isLost ? 0.56 : 0.52)) {
+      if (bestHybrid && bestHybrid.hScore >= 0.60) {
         // Only override an already-passing ZNCC match if ZNCC was genuinely weak
-        if (!passesAnchorCheck || confidence < requiredThreshold || bestHybrid.hScore > confidence + 0.08) {
+        if (!passesZncc || bestHybrid.hScore > confidence + 0.08) {
           hybridEllipseHit = bestHybrid;
         }
       }
     }
 
-    if (!hybridEllipseHit && (!passesAnchorCheck || confidence < requiredThreshold)) {
+    if (!hybridEllipseHit && !passesZncc) {
       this.lostStreak++;
       this.velX *= 0.4;
       this.velY *= 0.4;
@@ -917,7 +1020,11 @@ export class ZNCCTracker {
         this.kalman.vx *= 0.4;
         this.kalman.vy *= 0.4;
       }
-      const failureStage = !passesAnchorCheck ? 'low_anchor' : 'low_confidence';
+      const failureStage = spatialStepFail || corridorFail
+        ? 'spatial_gate'
+        : contextMismatch
+          ? 'context_mismatch'
+          : (!passesAnchorCheck ? 'low_anchor' : 'low_confidence');
       return {
         frameIdx,
         x: null,
@@ -978,6 +1085,43 @@ export class ZNCCTracker {
       outConfidence = Math.max(0, Math.min(1, confidence));
       trackerMethodUsed = fastAccepted ? 'lk_fast' : (isSubRoi ? 'zncc_roi' : 'zncc_full');
     }
+
+    // 2-frame spatial confirmation for large reacquire jumps (blocks single-frame background/rack hijacks)
+    const refJumpX = this.lastWinX ?? this.anchorWinX ?? globalWinX;
+    const refJumpY = this.lastWinY ?? this.anchorWinY ?? globalWinY;
+    const reacqDist = Math.hypot(globalWinX - refJumpX, globalWinY - refJumpY);
+    if (isLost && reacqDist > Math.max(this.searchRadius * 1.1, 45)) {
+      const prev = this.pendingReacquire;
+      const confirms =
+        prev &&
+        frameIdx - prev.frameIdx >= 1 &&
+        frameIdx - prev.frameIdx <= 3 &&
+        Math.hypot(globalWinX - prev.x, globalWinY - prev.y) <= Math.max(24, this.searchRadius * 0.55);
+      if (!confirms) {
+        this.pendingReacquire = { x: globalWinX, y: globalWinY, frameIdx };
+        this.lostStreak++;
+        this.velX *= 0.4;
+        this.velY *= 0.4;
+        if (this.kalman.initialized) {
+          this.kalman.vx *= 0.4;
+          this.kalman.vy *= 0.4;
+        }
+        return {
+          frameIdx,
+          x: null,
+          y: null,
+          tracked: false,
+          confidence: Math.max(0, Math.min(1, outConfidence)),
+          anchorScore: Math.max(0, bestAnchor),
+          radialScore: hybridEllipseHit ? hybridEllipseHit.radSim : bestRadial,
+          ellipseScore,
+          trackerMethodUsed: 'lost',
+          failureStage: 'reacquire_unconfirmed',
+          status: 'lost',
+        };
+      }
+    }
+    this.pendingReacquire = null;
 
     // Update Kalman + legacy velocity tracker on window center
     if (!isLost && this.lastWinX !== null && this.lastWinY !== null) {
@@ -1446,6 +1590,132 @@ export function detectPlateEllipses(gray, width, height, opts = {}) {
 }
 
 /**
+ * Post-tracking anti-teleport filter.
+ * Demotes physically impossible jumps that lack >= 3 consecutive high-confidence frames,
+ * plus isolated 1-2 frame low-confidence islands far from neighboring valid track points.
+ */
+export function filterBarbellTeleportOutliers(frames, width = 640, height = 480) {
+  if (!Array.isArray(frames) || frames.length < 2) {
+    return { rejectedCount: 0, rejectedIndices: [] };
+  }
+  const diag = Math.hypot(width || 640, height || 480);
+  const singleFrameJumpMax = Math.max(55, diag * 0.13);
+  const islandDistThresh = diag * 0.12;
+  const clusterRad = Math.max(40, diag * 0.06);
+
+  const getXY = (f) => {
+    if (!f || !f.tracked) return null;
+    const x = Number.isFinite(f.rawX) ? f.rawX : f.x;
+    const y = Number.isFinite(f.rawY) ? f.rawY : f.y;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    return { x, y };
+  };
+
+  const demote = (f, idx, rejectedSet) => {
+    f.tracked = false;
+    f.rawX = null;
+    f.rawY = null;
+    f.x = null;
+    f.y = null;
+    if ('stabX' in f) f.stabX = null;
+    if ('stabY' in f) f.stabY = null;
+    f.status = 'lost';
+    f.trackerMethodUsed = 'lost';
+    f.failureStage = 'teleport_rejected';
+    rejectedSet.add(idx);
+  };
+
+  const rejectedSet = new Set();
+
+  // Pass 1: reject physically impossible jumps without >= 3 consecutive high-conf (>= 0.80) frames
+  let lastValidIdx = -1;
+  let lastX = 0;
+  let lastY = 0;
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    const pt = getXY(f);
+    if (!pt) continue;
+    if (f.status === 'manual_override') {
+      lastValidIdx = i;
+      lastX = pt.x;
+      lastY = pt.y;
+      continue;
+    }
+    if (lastValidIdx === -1) {
+      lastValidIdx = i;
+      lastX = pt.x;
+      lastY = pt.y;
+      continue;
+    }
+    const frameGap = Math.max(1, i - lastValidIdx);
+    const jumpPx = Math.hypot(pt.x - lastX, pt.y - lastY);
+    const maxAllowedJump = singleFrameJumpMax * Math.min(2.2, 1 + 0.35 * (frameGap - 1));
+    const lowConfJump = (f.confidence ?? 0) < 0.72 && jumpPx > islandDistThresh;
+    if (jumpPx > maxAllowedJump || lowConfJump) {
+      let runLen = 0;
+      let prevPt = pt;
+      for (let j = i; j < frames.length && runLen < 3; j++) {
+        const fj = frames[j];
+        const pj = getXY(fj);
+        if (!pj) break;
+        const confJ = fj.confidence ?? 0;
+        if (fj.status !== 'manual_override' && confJ < 0.80) break;
+        if (j > i && Math.hypot(pj.x - prevPt.x, pj.y - prevPt.y) > clusterRad) break;
+        runLen++;
+        prevPt = pj;
+      }
+      if (runLen < 3) {
+        demote(f, i, rejectedSet);
+        continue;
+      }
+    }
+    lastValidIdx = i;
+    lastX = pt.x;
+    lastY = pt.y;
+  }
+
+  // Pass 2: reject isolated 1-2 frame low-confidence (< 0.72) islands far (> diag * 0.12) from neighbors
+  let i = 0;
+  while (i < frames.length) {
+    const pt = getXY(frames[i]);
+    if (!pt) { i++; continue; }
+    let end = i;
+    while (end + 1 < frames.length && getXY(frames[end + 1])) end++;
+    const segLen = end - i + 1;
+    if (segLen <= 2) {
+      let allLowConf = true;
+      for (let k = i; k <= end; k++) {
+        if (frames[k].status === 'manual_override' || (frames[k].confidence ?? 0) >= 0.72) {
+          allLowConf = false;
+          break;
+        }
+      }
+      if (allLowConf) {
+        let prevPt = null;
+        for (let p = i - 1; p >= 0; p--) {
+          const pp = getXY(frames[p]);
+          if (pp) { prevPt = pp; break; }
+        }
+        let nextPt = null;
+        for (let n = end + 1; n < frames.length; n++) {
+          const np = getXY(frames[n]);
+          if (np) { nextPt = np; break; }
+        }
+        const farPrev = prevPt ? Math.hypot(pt.x - prevPt.x, pt.y - prevPt.y) > islandDistThresh : false;
+        const farNext = nextPt ? Math.hypot(pt.x - nextPt.x, pt.y - nextPt.y) > islandDistThresh : false;
+        if ((prevPt && nextPt && farPrev && farNext) || (prevPt && !nextPt && farPrev) || (!prevPt && nextPt && farNext)) {
+          for (let k = i; k <= end; k++) demote(frames[k], k, rejectedSet);
+        }
+      }
+    }
+    i = end + 1;
+  }
+
+  const rejectedIndices = Array.from(rejectedSet).sort((a, b) => a - b);
+  return { rejectedCount: rejectedIndices.length, rejectedIndices };
+}
+
+/**
  * Summarizes per-frame tracker diagnostics (method breakdown, failure stages, mean confidence).
  */
 export function summarizeTrackerDiagnostics(frames) {
@@ -1464,6 +1734,10 @@ export function summarizeTrackerDiagnostics(frames) {
     init_failed: 0,
     low_anchor: 0,
     low_confidence: 0,
+    spatial_gate: 0,
+    context_mismatch: 0,
+    reacquire_unconfirmed: 0,
+    teleport_rejected: 0,
   };
   let confSum = 0;
   let confN = 0;
@@ -1495,6 +1769,7 @@ export function summarizeTrackerDiagnostics(frames) {
     trackedFrames: tracked,
     counts,
     failureStages,
+    teleportRejectedFrames: failureStages.teleport_rejected,
     meanTrackedConfidence: confN > 0 ? Math.round((confSum / confN) * 1000) / 1000 : null,
     meanEllipseScore: ellN > 0 ? Math.round((ellSum / ellN) * 1000) / 1000 : null,
   };

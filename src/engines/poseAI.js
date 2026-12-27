@@ -244,7 +244,14 @@ export function selectBestPoseCandidate(poses, width = 1, height = 1, context = 
   const prevBbox = context.prevBbox || null;
   const manualRoi = context.manualLifterRoi || null;
   const bodyRegion = context.bodyRegion || (context.preferUpper ? 'upper' : 'lower');
-  const useBarHint = context.barTracked !== false && context.barPoint && Number.isFinite(context.barPoint.x) && Number.isFinite(context.barPoint.y) && safeW > 0 && safeH > 0;
+  const useBarHint =
+    context.barTracked !== false &&
+    (context.barConfidence ?? 1) >= 0.78 &&
+    context.barPoint &&
+    Number.isFinite(context.barPoint.x) &&
+    Number.isFinite(context.barPoint.y) &&
+    safeW > 0 &&
+    safeH > 0;
   const barPtNorm = useBarHint
     ? { x: context.barPoint.x / safeW, y: context.barPoint.y / safeH }
     : null;
@@ -268,10 +275,10 @@ export function selectBestPoseCandidate(poses, width = 1, height = 1, context = 
       rejectedCount++;
       continue;
     }
-    // Reject tiny background/rack hallucinations (< 10% of frame diagonal in real pixel aspect ratio)
+    // Reject tiny background/rack/mirror hallucinations (< 13% of frame diagonal in real pixel aspect ratio)
     const spanDiagPx = Math.hypot(bbox.w * safeW, bbox.h * safeH);
     const spanDiagNorm = Math.hypot(bbox.w, bbox.h);
-    if (spanDiagPx / Math.max(1, diagPx) < 0.10) {
+    if (spanDiagPx / Math.max(1, diagPx) < 0.13) {
       rejectedCount++;
       continue;
     }
@@ -300,7 +307,7 @@ export function selectBestPoseCandidate(poses, width = 1, height = 1, context = 
       continue;
     }
 
-    // Rank by manual ROI lock, temporal continuity (prevBbox), valid barbell proximity, and foreground scale
+    // Rank by manual ROI lock, temporal continuity (prevBbox), high-confidence barbell proximity, and foreground scale
     let score = 0;
     if (manualRoi && Number.isFinite(manualRoi.minX) && Number.isFinite(manualRoi.maxX)) {
       const roiObj = {
@@ -328,7 +335,7 @@ export function selectBestPoseCandidate(poses, width = 1, height = 1, context = 
         if (!hl || (hl.visibility ?? 1) < CAND_VIS_THRESH) continue;
         minBarDist = Math.min(minBarDist, Math.hypot(hl.x - barPtNorm.x, hl.y - barPtNorm.y));
       }
-      score += Math.max(0, 1 - minBarDist * 1.2) * 1.6;
+      score += Math.max(0, 1 - minBarDist * 1.2) * 0.55;
     }
     // Mean core reliability & foreground scale bonus
     let visSum = 0;
@@ -1866,7 +1873,7 @@ export function toPoseLabSchema(analysis) {
 
   return {
     schema: 'barpath.pose/1',
-    appVersion: '7.1.0',
+    appVersion: '7.2.0',
     exercise: analysis?.exerciseId || 'custom',
     model: 'mediapipe-pose-lite',
     track: { width, height, rotation: 0 },

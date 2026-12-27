@@ -88,7 +88,8 @@ function analyzeSubset(framesSlice, refOrigin, calibration, axisUnit = null, dev
   const meanHorizontalDevPx = computeMean(absDevs);
   const maxHorizontalDevPx = Math.max(maxAnteriorPx, maxPosteriorPx);
 
-  const errorRatePct = verticalRomPx > 4 && rmsHorizontalDevPx !== null
+  const lowCoverage = framesSlice.length >= 10 && valid.length / framesSlice.length < 0.30;
+  const errorRatePct = !lowCoverage && verticalRomPx > 4 && rmsHorizontalDevPx !== null
     ? (rmsHorizontalDevPx / verticalRomPx) * 100
     : null;
 

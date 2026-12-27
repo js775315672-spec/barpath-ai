@@ -35,6 +35,88 @@ export function drawVideoFrameRotated(ctx, video, width, height, rotationDeg = 0
 }
 
 /**
+ * Computes a normalized 32x32 grayscale luminance signature for orientation cross-checks.
+ */
+export function computeFrameSignature32(ctx, sourceObj, rotDeg = 0) {
+  if (!ctx || !sourceObj) return null;
+  try {
+    drawVideoFrameRotated(ctx, sourceObj, 32, 32, rotDeg);
+    const img = ctx.getImageData(0, 0, 32, 32);
+    const d = img?.data;
+    if (!d || d.length < 32 * 32 * 4) return null;
+    const n = 32 * 32;
+    const sig = new Float32Array(n);
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      const o = i * 4;
+      const lum = 0.299 * d[o] + 0.587 * d[o + 1] + 0.114 * d[o + 2];
+      sig[i] = lum;
+      sum += lum;
+    }
+    const mean = sum / n;
+    let sq = 0;
+    for (let i = 0; i < n; i++) {
+      const v = sig[i] - mean;
+      sig[i] = v;
+      sq += v * v;
+    }
+    const std = Math.sqrt(sq / n);
+    if (!Number.isFinite(std) || std < 1.5) return null;
+    const inv = 1 / Math.sqrt(sq);
+    for (let i = 0; i < n; i++) sig[i] *= inv;
+    return sig;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Dot-product Pearson correlation between two normalized 32x32 signatures.
+ */
+export function correlateSignatures(sigA, sigB) {
+  if (!sigA || !sigB || sigA.length !== sigB.length || sigA.length === 0) return 0;
+  let dot = 0;
+  for (let i = 0; i < sigA.length; i++) dot += sigA[i] * sigB[i];
+  return Number.isFinite(dot) ? dot : 0;
+}
+
+/**
+ * Verifies WebCodecs VideoFrame orientation against a <video> 32x32 reference signature.
+ * Tests initialRot first, then +180/+90/+270 if correlation < 0.78.
+ */
+export function resolveVerifiedWebCodecsRotation(vf, refSig, initialRot = 0, scratchCtx = null) {
+  const normInit = ((Math.round(initialRot || 0) % 360) + 360) % 360;
+  if (!vf || !refSig || !scratchCtx) {
+    return { ok: true, rotation: normInit, corr: null, skipped: true };
+  }
+  const candidates = [
+    normInit,
+    (normInit + 180) % 360,
+    (normInit + 90) % 360,
+    (normInit + 270) % 360,
+  ].filter((v, idx, arr) => arr.indexOf(v) === idx);
+
+  let bestRot = normInit;
+  let bestCorr = -1;
+  for (const cand of candidates) {
+    const sig = computeFrameSignature32(scratchCtx, vf, cand);
+    const corr = correlateSignatures(sig, refSig);
+    if (corr > bestCorr) {
+      bestCorr = corr;
+      bestRot = cand;
+    }
+    if (cand === normInit && corr >= 0.78) {
+      return { ok: true, rotation: normInit, corr: Math.round(corr * 1000) / 1000, skipped: false };
+    }
+  }
+  const rounded = Math.round(bestCorr * 1000) / 1000;
+  if (bestCorr >= 0.78) {
+    return { ok: true, rotation: bestRot, corr: rounded, skipped: false };
+  }
+  return { ok: false, rotation: normInit, corr: rounded, skipped: false };
+}
+
+/**
  * Creates a fresh isolated offscreen analysis canvas (never shared with display/overlay layers).
  */
 export function createAnalysisCanvas(width, height) {
@@ -667,9 +749,13 @@ export async function analyzeVideoFrames(video, options) {
     const barPoint = barTracked && barHint && Number.isFinite(barHint.x) && Number.isFinite(barHint.y)
       ? barHint
       : null;
+    const barConfidence = Number.isFinite(extraCtx.barConfidence)
+      ? extraCtx.barConfidence
+      : (barTracked ? 1 : 0);
     const poseCtx = {
       barPoint,
       barTracked,
+      barConfidence,
       prevBbox: lastPoseBbox,
       manualLifterRoi,
       manualLifterSeed,
@@ -886,6 +972,11 @@ export async function analyzeVideoFrames(video, options) {
   // === TIER 1: WebCodecs zero-seek sequential MP4 decoding (refIdx 0..240 & local MP4) ===
   let usedWebCodecsPhase1 = false;
   let wcGrayCache = null;
+  let wcOrientationVerified = false;
+  let wcOrientationDeg = null;
+  let wcOrientationCorr = null;
+  let wcOrientationFailed = false;
+  let verifiedWcRot = null;
   if (
     refIdx >= 0 &&
     refIdx <= 240 &&
@@ -895,6 +986,24 @@ export async function analyzeVideoFrames(video, options) {
     typeof EncodedVideoChunk !== 'undefined'
   ) {
     try {
+      let sigCtx = null;
+      let refSig = null;
+      if (typeof document !== 'undefined' && video && video.readyState >= 2) {
+        const sc = document.createElement('canvas');
+        sc.width = 32;
+        sc.height = 32;
+        sigCtx = sc.getContext('2d', { willReadFrequently: true });
+        try {
+          if (timestamps.length > 0 && Math.abs((video.currentTime || 0) - timestamps[0]) > 0.08) {
+            await seekVideo(video, timestamps[0]);
+            if (video.readyState !== undefined && video.readyState < 2) await waitForDecodedFrame(video, 400);
+          }
+          refSig = computeFrameSignature32(sigCtx, video, rot.rotation);
+        } catch {
+          refSig = null;
+        }
+      }
+
       if (refIdx > 0) wcGrayCache = new Array(refIdx);
       const wcRes = await decodeMp4SequentialFrames(
         sourceFile,
@@ -906,9 +1015,24 @@ export async function analyzeVideoFrames(video, options) {
           if (isDup) duplicateCount++;
           prevActualTime = ptsSec;
 
-          const effRot = (wcTkhdRot && (vf.displayWidth !== vw || vf.displayHeight !== vh))
-            ? (rot.rotation + wcTkhdRot) % 360
-            : rot.rotation;
+          const vfRot = Number.isFinite(vf?.rotation) ? ((vf.rotation % 360) + 360) % 360 : 0;
+          const dimsDiffer = vw > 0 && vh > 0 && (vf.displayWidth !== vw || vf.displayHeight !== vh);
+          const tkhdApplied = wcTkhdRot && (wcTkhdRot === 180 || dimsDiffer);
+          const initialEffRot = (rot.rotation + (tkhdApplied ? wcTkhdRot : vfRot)) % 360;
+
+          if (i === 0 && verifiedWcRot === null && refSig && sigCtx) {
+            const check = resolveVerifiedWebCodecsRotation(vf, refSig, initialEffRot, sigCtx);
+            wcOrientationCorr = check.corr;
+            if (!check.ok) {
+              wcOrientationFailed = true;
+              wcOrientationVerified = false;
+              return false;
+            }
+            verifiedWcRot = check.rotation;
+            wcOrientationDeg = check.rotation;
+            wcOrientationVerified = !check.skipped;
+          }
+          const effRot = verifiedWcRot !== null ? verifiedWcRot : initialEffRot;
           const wantPoseNow = doPoseInPhase1 && (i % poseStride === 0);
 
           if (i < refIdx && wcGrayCache) {
@@ -917,7 +1041,7 @@ export async function analyzeVideoFrames(video, options) {
             let poseObj = makeEmptyPose(initPoseStatus);
             if (wantPoseNow) {
               const tp = nowMs();
-              poseObj = await runPoseOnCanvas(null, canvas, { barTracked: false, timestampMs: Math.round(reqT * 1000) });
+              poseObj = await runPoseOnCanvas(null, canvas, { barTracked: false, barConfidence: 0, timestampMs: Math.round(reqT * 1000) });
               poseMs += nowMs() - tp;
             }
             wcGrayCache[i] = { gray: pxRes.gray, reqT, actualTime: ptsSec, seekTimedOut: false, isDuplicateFrame: isDup, pose: poseObj };
@@ -945,7 +1069,8 @@ export async function analyzeVideoFrames(video, options) {
             const tp = nowMs();
             const hasTracked = tracker.lastValidX !== null && tracker.lostStreak === 0;
             const bh = hasTracked ? { x: tracker.lastValidX, y: tracker.lastValidY } : null;
-            poseObj = await runPoseOnCanvas(bh, canvas, { barTracked: hasTracked, timestampMs: Math.round(reqT * 1000) });
+            const prevConf = i > 0 ? (frames[i - 1]?.confidence ?? 0) : 0;
+            poseObj = await runPoseOnCanvas(bh, canvas, { barTracked: hasTracked, barConfidence: prevConf, timestampMs: Math.round(reqT * 1000) });
             poseMs += nowMs() - tp;
           }
 
@@ -976,7 +1101,7 @@ export async function analyzeVideoFrames(video, options) {
         { signal }
       );
 
-      if (wcRes.supported && (wcRes.delivered > 0 || wcRes.earlyStopped || wcRes.cancelled)) {
+      if (!wcOrientationFailed && wcRes.supported && (wcRes.delivered > 0 || wcRes.earlyStopped || wcRes.cancelled)) {
         usedWebCodecsPhase1 = true;
         decoderType = 'webcodecs';
         if (wcRes.cancelled) {
@@ -1064,7 +1189,7 @@ export async function analyzeVideoFrames(video, options) {
           let poseObj = makeEmptyPose(initPoseStatus);
           if (doPoseInPhase1 && (i % poseStride === 0)) {
             const tp = nowMs();
-            poseObj = await runPoseOnCanvas(null, canvas, { barTracked: false, timestampMs: Math.round(reqT * 1000) });
+            poseObj = await runPoseOnCanvas(null, canvas, { barTracked: false, barConfidence: 0, timestampMs: Math.round(reqT * 1000) });
             poseMs += nowMs() - tp;
           }
           grayCache[i] = { gray: pxRes.gray, reqT, actualTime, seekTimedOut: seekRes.timedOut, isDuplicateFrame: isDup, pose: poseObj };
@@ -1101,7 +1226,8 @@ export async function analyzeVideoFrames(video, options) {
           const tp = nowMs();
           const hasTracked = tracker.lastValidX !== null && tracker.lostStreak === 0;
           const bh = hasTracked ? { x: tracker.lastValidX, y: tracker.lastValidY } : null;
-          poseObj = await runPoseOnCanvas(bh, canvas, { barTracked: hasTracked, timestampMs: Math.round(reqT * 1000) });
+          const prevConf = i > 0 ? (frames[i - 1]?.confidence ?? 0) : 0;
+          poseObj = await runPoseOnCanvas(bh, canvas, { barTracked: hasTracked, barConfidence: prevConf, timestampMs: Math.round(reqT * 1000) });
           poseMs += nowMs() - tp;
         }
 
@@ -1265,6 +1391,7 @@ export async function analyzeVideoFrames(video, options) {
             const bh = barTracked ? { x: f.rawX, y: f.rawY } : null;
             f.pose = await runPoseOnCanvas(bh, srcCanvas, {
               barTracked,
+              barConfidence: f?.confidence ?? 0,
               timestampMs: Math.round((Number.isFinite(f.time) ? f.time : k / safeFps) * 1000),
             });
             if (entry.kind === 'bitmap' && typeof entry.data?.close === 'function') {
@@ -1310,6 +1437,7 @@ export async function analyzeVideoFrames(video, options) {
             const bh = barTracked ? { x: f.rawX, y: f.rawY } : null;
             f.pose = await runPoseOnCanvas(bh, canvas, {
               barTracked,
+              barConfidence: f?.confidence ?? 0,
               timestampMs: Math.round((Number.isFinite(f.time) ? f.time : k / safeFps) * 1000),
             });
             const pct = Math.min(99, 65 + Math.round(((k + 1) / poseIndices.length) * 34));
@@ -1331,9 +1459,11 @@ export async function analyzeVideoFrames(video, options) {
                 targetTimesPose,
                 async (k, vf, _ptsSec, wcTkhdRot = 0) => {
                   if (signal.cancelled) return false;
-                  const effRot = (wcTkhdRot && (vf.displayWidth !== vw || vf.displayHeight !== vh))
-                    ? (rot.rotation + wcTkhdRot) % 360
-                    : rot.rotation;
+                  const vfRot = Number.isFinite(vf?.rotation) ? ((vf.rotation % 360) + 360) % 360 : 0;
+                  const dimsDiffer = vw > 0 && vh > 0 && (vf.displayWidth !== vw || vf.displayHeight !== vh);
+                  const tkhdApplied = wcTkhdRot && (wcTkhdRot === 180 || dimsDiffer);
+                  const fallbackRot = (rot.rotation + (tkhdApplied ? wcTkhdRot : vfRot)) % 360;
+                  const effRot = verifiedWcRot !== null ? verifiedWcRot : fallbackRot;
                   await processPoseFrame(k, vf, effRot);
                   return true;
                 },
@@ -1400,6 +1530,9 @@ export async function analyzeVideoFrames(video, options) {
       poseDecoderType,
       poseRunningMode: poseEngine?.getStatusInfo?.()?.runningMode || poseRunningMode,
       poseInputWidth: useSinglePassPoseCache ? poseW : width,
+      wcOrientationVerified,
+      wcOrientationDeg,
+      wcOrientationCorr,
       preflightMs: Math.round(preflightMs),
       barbellMs: Math.round(barbellMs),
       poseInitMs: Math.round(poseInitMs),

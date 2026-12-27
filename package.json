@@ -1,6 +1,6 @@
 {
   "name": "barpath-ai",
-  "version": "7.1.0",
+  "version": "7.2.0",
   "private": true,
   "type": "module",
   "description": "BARPATH AI — Offline-first Barbell Path, VBT, MediaPipe Pose AI, Biomechanics & Personal Training Optimization Platform",

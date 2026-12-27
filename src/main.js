@@ -50,7 +50,7 @@ import { renderAITab } from './ui/aiTab.js';
 import { renderMiniSparklineSVG } from './ui/charts.js';
 import { calculatePlateLoading } from './engines/plateCalculator.js';
 
-const APP_VERSION = '7.1.0';
+const APP_VERSION = '7.2.0';
 const poseEngine = new PoseAIEngine();
 
 const state = {
@@ -333,7 +333,7 @@ function buildAppShell() {
         <div class="brand">
           <span class="brand-dot" aria-hidden="true"></span>
           <span class="brand-name">BARPATH AI</span>
-          <span class="brand-sub">v7.1 · POSE+</span>
+          <span class="brand-sub">v7.2 · COORD+</span>
         </div>
         <div class="topbar-controls">
           <select id="selExercise" class="top-select" aria-label="운동 종목 선택">
