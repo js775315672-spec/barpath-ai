@@ -451,25 +451,48 @@ export function segmentReps(frames, exerciseConfig, kinematics = null, manualBou
     }
   }
 
-  // Flag incomplete reps & compute rest times
+  // Flag incomplete, unrack/rerack, and failed reps & compute rest times
   const roms = reps.map((r) => r.romPx).filter((v) => Number.isFinite(v) && v > 0);
   const medRom = computeMedian(roms) || 0;
+  const maxRom = roms.length ? Math.max(...roms) : 0;
+  const isEccFirst = mode === 'eccentric_first';
   for (let i = 0; i < reps.length; i++) {
-    const cov = evaluateRepCoverage(reps[i], frames, times);
-    reps[i].concentricCoverageRatio = cov.concentricCoverageRatio;
-    reps[i].maxConcentricGapSec = cov.maxConcentricGapSec;
-    reps[i].boundariesValid = cov.boundariesValid;
+    const rep = reps[i];
+    const cov = evaluateRepCoverage(rep, frames, times);
+    rep.concentricCoverageRatio = cov.concentricCoverageRatio;
+    rep.maxConcentricGapSec = cov.maxConcentricGapSec;
+    rep.boundariesValid = cov.boundariesValid;
+
+    // Perpendicular span (walkout/rerack horizontal drift) across the rep
+    let minPerp = Infinity;
+    let maxPerp = -Infinity;
+    for (let j = rep.startFrame; j <= rep.endFrame; j++) {
+      const pv = kin.rawPerpPx?.[j];
+      if (Number.isFinite(pv)) {
+        if (pv < minPerp) minPerp = pv;
+        if (pv > maxPerp) maxPerp = pv;
+      }
+    }
+    const perpSpanPx = maxPerp > minPerp ? maxPerp - minPerp : 0;
+    const eccRomPx = isEccFirst && Number.isFinite(rep.eccentricStartFrame) && Number.isFinite(rep.reversalFrame)
+      ? Math.max(0, (y[rep.eccentricStartFrame] ?? 0) - (y[rep.reversalFrame] ?? 0))
+      : 0;
+    const isEdgeRep = i === 0 || i === reps.length - 1;
 
     let invalidReason = null;
     if (!cov.boundariesValid) invalidReason = 'boundary_lost';
     else if (cov.concentricCoverageRatio < MIN_CONC_COVERAGE) invalidReason = 'low_coverage';
     else if (cov.maxConcentricGapSec > MAX_BRIDGE_GAP_SEC + 1e-4) invalidReason = 'gap_too_long';
-    else if (reps[i].romPx < 4) invalidReason = 'insufficient_rom';
-    else if (medRom > 0 && reps[i].romPx < medRom * 0.55) invalidReason = 'partial_rom';
+    else if (isEccFirst && reps.length >= 2 && isEdgeRep && maxRom > 0 && rep.romPx < maxRom * 0.68 && perpSpanPx > rep.romPx * 1.15) {
+      invalidReason = 'unrack_or_rerack';
+    } else if (isEccFirst && eccRomPx >= Math.max(20, maxRom * 0.65) && rep.romPx < eccRomPx * 0.55) {
+      invalidReason = 'failed_rep';
+    } else if (rep.romPx < 4) invalidReason = 'insufficient_rom';
+    else if (medRom > 0 && rep.romPx < medRom * 0.55) invalidReason = 'partial_rom';
 
-    reps[i].isIncomplete = invalidReason !== null;
-    reps[i].invalidReason = invalidReason;
-    reps[i].restTimeSec = i > 0 ? Math.max(0, times[reps[i].startFrame] - times[reps[i - 1].endFrame]) : 0;
+    rep.isIncomplete = invalidReason !== null;
+    rep.invalidReason = invalidReason;
+    rep.restTimeSec = i > 0 ? Math.max(0, times[rep.startFrame] - times[reps[i - 1].endFrame]) : 0;
   }
 
   return reps;

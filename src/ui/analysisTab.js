@@ -490,7 +490,30 @@ export function renderAnalysisTab(container, state, callbacks) {
           <div class="sync-item"><span>보정 방식</span><strong>${escapeHtml(analysis.calibration?.labelKo || analysis.calibration?.method || '미보정')}</strong></div>
           <div class="sync-item"><span>분석 모드</span><strong>${analysis.analysisMode === 'preview' ? `빠른 미리보기 (${analysis.analysisFps ?? '—'}fps · 참고용)` : analysis.analysisMode === 'standard' ? `표준 분석 (${analysis.analysisFps ?? '—'}fps)` : `정밀 분석 (${analysis.analysisFps ?? '—'}fps)`}${Number.isFinite(analysis.analysisElapsedSec) ? ` · ${analysis.analysisElapsedSec.toFixed(1)}s` : ''}</strong></div>
           <div class="sync-item"><span>오프라인 준비</span><strong>앱 ${state.offlineStatus?.appReady ? '완료' : '대기'} · AI ${state.offlineStatus?.aiReady ? '완료' : `${state.offlineStatus?.aiCachedCount ?? 0}/${state.offlineStatus?.aiTotalCount ?? 0}`}</strong></div>
+          <div class="sync-item"><span>촬영 각도 추정</span><strong>${pose.cameraView ? `${escapeHtml(pose.cameraView.labelKo)}${pose.cameraView.angle2DReliable ? '' : ' (2D 참고)'}` : '미확인'}</strong></div>
+          <div class="sync-item"><span>보정 경사·불확실성</span><strong>${Number.isFinite(analysis.calibration?.obliquityDeg) ? `${analysis.calibration.obliquityDeg.toFixed(0)}° · ±${analysis.calibration.perspectiveUncertaintyPct ?? '—'}%` : (analysis.calibration?.mmPerPx ? '직각 가정' : '미보정')}</strong></div>
         </div>
+        ${analysis.trackerDiagnostics ? `
+          <div class="disclaimer-note" style="margin-bottom:8px;">
+            <strong>바벨 추적 진단:</strong>
+            고속LK ${analysis.trackerDiagnostics.counts?.lk_fast ?? 0} ·
+            ROI ${analysis.trackerDiagnostics.counts?.zncc_roi ?? 0} ·
+            타원하이브리드 ${analysis.trackerDiagnostics.counts?.hybrid_ellipse ?? 0} ·
+            재탐색 ${analysis.trackerDiagnostics.counts?.reacquired_ellipse ?? 0} ·
+            수동보정 ${analysis.trackerDiagnostics.counts?.manual_override ?? 0} ·
+            손실 ${analysis.trackerDiagnostics.counts?.lost ?? 0} ·
+            초기화실패 ${analysis.trackerDiagnostics.counts?.init_failed ?? 0}
+          </div>
+        ` : ''}
+        ${analysis.poseDiagnostics && analysis.poseDiagnostics.rawFramesAttempted > 0 ? `
+          <div class="disclaimer-note" style="margin-bottom:8px;">
+            <strong>관절 AI 원인 분해 (${escapeHtml(analysis.poseDiagnostics.runningMode || 'IMAGE')}):</strong>
+            원시 검출 ${analysis.poseDiagnostics.rawModelDetectedFrames ?? 0}/${analysis.poseDiagnostics.rawFramesAttempted ?? 0} ·
+            후보필터 제외 ${analysis.poseDiagnostics.droppedByCandidateFilterFrames ?? 0} ·
+            임계값 제외 ${analysis.poseDiagnostics.droppedByJointThresholdFrames ?? 0} ·
+            최종 유효 ${analysis.poseDiagnostics.validFrames ?? 0}
+          </div>
+        ` : ''}
         <div class="insight-list">
           ${(analysis.exerciseEval?.insights || []).map((ins) => `
             <div class="insight-row">
@@ -516,7 +539,7 @@ export function renderAnalysisTab(container, state, callbacks) {
               `}
             </div>
           </div>
-          ${poseInfo?.modelVersion ? `<div class="disclaimer-note">MediaPipe v${escapeHtml(poseInfo.modelVersion)} (${escapeHtml(poseInfo.modelNameKo || 'Pose Landmarker Lite (오프라인 내장)')}) · 분할 무결성(SHA-256) ${poseInfo.integrityOk ? '통과' : '미확인'} · ${escapeHtml(poseInfo.error || '인물 고정 ROI + 바벨 추적 독립 실행')}</div>` : ''}
+          ${poseInfo?.modelVersion ? `<div class="disclaimer-note">MediaPipe v${escapeHtml(poseInfo.modelVersion)} (${escapeHtml(poseInfo.modelNameKo || 'Pose Landmarker Lite (오프라인 내장)')} · ${escapeHtml(poseInfo.runningMode || 'VIDEO')}) · 분할 무결성(SHA-256) ${poseInfo.integrityOk ? '통과' : '미확인'} · ${escapeHtml(poseInfo.error || '바벨·관절 완전 독립 실행')}</div>` : ''}
         </div>
       </div>
     </div>

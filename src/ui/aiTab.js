@@ -183,6 +183,8 @@ export function renderAITab(container, state, callbacks = {}) {
         <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
           <span class="card-title">세트 수행 분석 · ${escapeHtml(ex.nameKo)}</span>
           <div style="display:flex; gap:5px; flex-wrap:wrap;">
+            ${rec.singleRepMode ? '<span class="badge badge-yellow">단일 고중량 반복</span>' : ''}
+            ${rec.vbtOnly ? '<span class="badge badge-sky">VBT 단독 판정</span>' : ''}
             ${rec.recommendationMode === 'machine_relative' ? '<span class="badge badge-sky">기구 상대 추천</span>' : ''}
             <span class="badge ${relBadgeClass}">${escapeHtml(rec.reliabilityLabelKo || '신뢰도 보통')}</span>
             <span class="badge ${badgeCls}">${escapeHtml(rec.actionLabelKo)}</span>

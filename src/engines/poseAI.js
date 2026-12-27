@@ -30,8 +30,10 @@ const LM = {
 };
 
 const CORE_LM_IDS = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
-const VIS_THRESH = 0.48;
-const PRES_THRESH = 0.45;
+const VIS_THRESH = 0.42;
+const PRES_THRESH = 0.38;
+const CAND_VIS_THRESH = 0.35;
+const CAND_PRES_THRESH = 0.35;
 
 export function isLandmarkReliable(pt, thresh = VIS_THRESH) {
   if (!pt || pt.occluded || pt.rejected) return false;
@@ -62,7 +64,7 @@ function angleFromVerticalDeg(top, bottom) {
   return (Math.atan2(Math.abs(dx), Math.max(1e-5, Math.abs(dy))) * 180) / Math.PI;
 }
 
-function computeNormBbox(landmarks) {
+function computeNormBbox(landmarks, visThresh = CAND_VIS_THRESH, presThresh = CAND_PRES_THRESH) {
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -73,7 +75,7 @@ function computeNormBbox(landmarks) {
     if (!l) continue;
     const vis = l.visibility ?? 1;
     const pres = l.presence ?? 1;
-    if (vis < VIS_THRESH || pres < PRES_THRESH) continue;
+    if (vis < visThresh || pres < presThresh) continue;
     if (!Number.isFinite(l.x) || !Number.isFinite(l.y)) continue;
     if (l.x < -0.08 || l.x > 1.08 || l.y < -0.08 || l.y > 1.08) continue;
     minX = Math.min(minX, l.x);
@@ -102,14 +104,59 @@ function bboxIoU(a, b) {
 }
 
 /**
+ * Estimates camera viewing angle from pixel shoulder-width vs torso-length ratio.
+ */
+export function estimateCameraViewAngle(landmarks, width = 1, height = 1) {
+  if (!Array.isArray(landmarks) || landmarks.length < 33) {
+    return { viewAngle: 'unknown', labelKo: '미확인', angle2DReliable: false, noteKo: '관절 데이터 부족' };
+  }
+  const safeW = width > 0 ? width : 1;
+  const safeH = height > 0 ? height : 1;
+  const ls = landmarks[LM.L_SHOULDER];
+  const rs = landmarks[LM.R_SHOULDER];
+  const lh = landmarks[LM.L_HIP];
+  const rh = landmarks[LM.R_HIP];
+  const ok = (p) => p && Number.isFinite(p.x) && Number.isFinite(p.y) && (p.visibility ?? 1) >= 0.35 && (p.presence ?? 1) >= 0.35;
+
+  if (!ok(ls) || !ok(rs) || (!ok(lh) && !ok(rh))) {
+    return { viewAngle: 'unknown', labelKo: '미확인', angle2DReliable: false, noteKo: '어깨·골반 양측 관측 부족' };
+  }
+  const shoulderW = Math.hypot((ls.x - rs.x) * safeW, (ls.y - rs.y) * safeH);
+  const midSx = (ls.x + rs.x) * 0.5;
+  const midSy = (ls.y + rs.y) * 0.5;
+  const midHx = ok(lh) && ok(rh) ? (lh.x + rh.x) * 0.5 : (ok(lh) ? lh.x : rh.x);
+  const midHy = ok(lh) && ok(rh) ? (lh.y + rh.y) * 0.5 : (ok(lh) ? lh.y : rh.y);
+  const torsoLen = Math.hypot((midSx - midHx) * safeW, (midSy - midHy) * safeH);
+  if (torsoLen < 1e-4) {
+    return { viewAngle: 'unknown', labelKo: '미확인', angle2DReliable: false, noteKo: '몸통 길이 부족' };
+  }
+  const ratio = shoulderW / torsoLen;
+  if (ratio <= 0.32) {
+    return { viewAngle: 'side_90', labelKo: '측면 ~90°', angle2DReliable: true, ratio: Math.round(ratio * 100) / 100, noteKo: '시상면 2D 관절각 분석에 적합' };
+  }
+  if (ratio <= 0.58) {
+    return { viewAngle: 'oblique_45', labelKo: '사선 ~45°', angle2DReliable: false, ratio: Math.round(ratio * 100) / 100, noteKo: '원근 단축으로 2D 관절각 참고용 해석 필요' };
+  }
+  return { viewAngle: 'front_0', labelKo: '정면 ~0°', angle2DReliable: false, ratio: Math.round(ratio * 100) / 100, noteKo: '좌우 비대칭 분석에 유리 (굴곡각 측정 한계)' };
+}
+
+/**
  * Selects the true lifter pose from multi-pose detections and rejects
- * background rack/spotter hallucinations (P0 fix).
+ * background rack/spotter hallucinations.
+ * V7.0: True pixel aspect-ratio limb checks, relaxed oblique ratio bounds, partial upper-body support,
+ * optional manualLifterRoi lock, and decoupled barbell proximity (ignored when barTracked === false).
  */
 export function selectBestPoseCandidate(poses, width = 1, height = 1, context = {}) {
   if (!Array.isArray(poses) || poses.length === 0) return null;
+  const safeW = width > 1 ? width : 1;
+  const safeH = height > 1 ? height : 1;
+  const diagPx = Math.hypot(safeW, safeH);
   const prevBbox = context.prevBbox || null;
-  const barPtNorm = context.barPoint && Number.isFinite(context.barPoint.x) && Number.isFinite(context.barPoint.y) && width > 0 && height > 0
-    ? { x: context.barPoint.x / width, y: context.barPoint.y / height }
+  const manualRoi = context.manualLifterRoi || null;
+  const bodyRegion = context.bodyRegion || (context.preferUpper ? 'upper' : 'lower');
+  const useBarHint = context.barTracked !== false && context.barPoint && Number.isFinite(context.barPoint.x) && Number.isFinite(context.barPoint.y) && safeW > 0 && safeH > 0;
+  const barPtNorm = useBarHint
+    ? { x: context.barPoint.x / safeW, y: context.barPoint.y / safeH }
     : null;
 
   let best = null;
@@ -120,44 +167,65 @@ export function selectBestPoseCandidate(poses, width = 1, height = 1, context = 
       rejectedCount++;
       continue;
     }
-    const bbox = computeNormBbox(lms);
-    if (!bbox || bbox.count < 4) {
+    const bbox = computeNormBbox(lms, CAND_VIS_THRESH, CAND_PRES_THRESH);
+    const hasUpperAnchor =
+      ((lms[LM.L_SHOULDER]?.visibility ?? 0) >= CAND_VIS_THRESH && (lms[LM.L_ELBOW]?.visibility ?? 0) >= CAND_VIS_THRESH) ||
+      ((lms[LM.R_SHOULDER]?.visibility ?? 0) >= CAND_VIS_THRESH && (lms[LM.R_ELBOW]?.visibility ?? 0) >= CAND_VIS_THRESH) ||
+      ((lms[LM.L_SHOULDER]?.visibility ?? 0) >= CAND_VIS_THRESH && (lms[LM.L_WRIST]?.visibility ?? 0) >= CAND_VIS_THRESH) ||
+      ((lms[LM.R_SHOULDER]?.visibility ?? 0) >= CAND_VIS_THRESH && (lms[LM.R_WRIST]?.visibility ?? 0) >= CAND_VIS_THRESH);
+    const minCountOk = bbox && (bbox.count >= 3 || (bodyRegion === 'upper' && bbox.count >= 2 && hasUpperAnchor));
+    if (!minCountOk) {
       rejectedCount++;
       continue;
     }
-    // Reject tiny background/rack hallucinations (< 10% of frame diagonal)
-    const spanDiag = Math.hypot(bbox.w, bbox.h);
-    if (spanDiag < 0.10 * Math.SQRT2) {
+    // Reject tiny background/rack hallucinations (< 10% of frame diagonal in real pixel aspect ratio)
+    const spanDiagPx = Math.hypot(bbox.w * safeW, bbox.h * safeH);
+    const spanDiagNorm = Math.hypot(bbox.w, bbox.h);
+    if (spanDiagPx / Math.max(1, diagPx) < 0.10) {
       rejectedCount++;
       continue;
     }
 
-    // Anatomical limb ratio sanity check when bilateral or ipsilateral pairs are visible
+    // Aspect-ratio-aware anatomical limb ratio sanity check (only reject if >= 2 independent pairs fail)
     const segLen = (i, j) => {
       const a = lms[i];
       const b = lms[j];
       if (!a || !b) return null;
-      if ((a.visibility ?? 1) < VIS_THRESH || (b.visibility ?? 1) < VIS_THRESH) return null;
-      if ((a.presence ?? 1) < PRES_THRESH || (b.presence ?? 1) < PRES_THRESH) return null;
-      return Math.hypot(a.x - b.x, a.y - b.y);
+      if ((a.visibility ?? 1) < CAND_VIS_THRESH || (b.visibility ?? 1) < CAND_VIS_THRESH) return null;
+      if ((a.presence ?? 1) < CAND_PRES_THRESH || (b.presence ?? 1) < CAND_PRES_THRESH) return null;
+      return Math.hypot((a.x - b.x) * safeW, (a.y - b.y) * safeH);
     };
-    const checkRatio = (la, lb) => {
-      if (la === null || lb === null || la < 1e-4 || lb < 1e-4) return true;
+    const isPairBad = (la, lb) => {
+      if (la === null || lb === null || la < 1e-3 || lb < 1e-3) return false;
       const ratio = la / lb;
-      return ratio >= 0.25 && ratio <= 4.0;
+      return ratio < 0.18 || ratio > 5.5;
     };
-    const ratioOk =
-      checkRatio(segLen(LM.L_SHOULDER, LM.L_ELBOW), segLen(LM.L_ELBOW, LM.L_WRIST)) &&
-      checkRatio(segLen(LM.R_SHOULDER, LM.R_ELBOW), segLen(LM.R_ELBOW, LM.R_WRIST)) &&
-      checkRatio(segLen(LM.L_HIP, LM.L_KNEE), segLen(LM.L_KNEE, LM.L_ANKLE)) &&
-      checkRatio(segLen(LM.R_HIP, LM.R_KNEE), segLen(LM.R_KNEE, LM.R_ANKLE));
-    if (!ratioOk) {
+    const badPairs =
+      (isPairBad(segLen(LM.L_SHOULDER, LM.L_ELBOW), segLen(LM.L_ELBOW, LM.L_WRIST)) ? 1 : 0) +
+      (isPairBad(segLen(LM.R_SHOULDER, LM.R_ELBOW), segLen(LM.R_ELBOW, LM.R_WRIST)) ? 1 : 0) +
+      (isPairBad(segLen(LM.L_HIP, LM.L_KNEE), segLen(LM.L_KNEE, LM.L_ANKLE)) ? 1 : 0) +
+      (isPairBad(segLen(LM.R_HIP, LM.R_KNEE), segLen(LM.R_KNEE, LM.R_ANKLE)) ? 1 : 0);
+    if (badPairs >= 2) {
       rejectedCount++;
       continue;
     }
 
-    // Rank by temporal continuity (prevBbox), barbell proximity, and foreground scale
+    // Rank by manual ROI lock, temporal continuity (prevBbox), valid barbell proximity, and foreground scale
     let score = 0;
+    if (manualRoi && Number.isFinite(manualRoi.minX) && Number.isFinite(manualRoi.maxX)) {
+      const roiObj = {
+        minX: manualRoi.minX,
+        minY: manualRoi.minY,
+        maxX: manualRoi.maxX,
+        maxY: manualRoi.maxY,
+        w: Math.max(0.01, manualRoi.maxX - manualRoi.minX),
+        h: Math.max(0.01, manualRoi.maxY - manualRoi.minY),
+      };
+      const roiIou = bboxIoU(bbox, roiObj);
+      const inside = bbox.cx >= roiObj.minX && bbox.cx <= roiObj.maxX && bbox.cy >= roiObj.minY && bbox.cy <= roiObj.maxY;
+      if (inside || roiIou > 0.1) score += 4.0 + roiIou * 2.5;
+      else score -= 2.0;
+    }
     if (prevBbox) {
       const iou = bboxIoU(bbox, prevBbox);
       const centDist = Math.hypot(bbox.cx - prevBbox.cx, bbox.cy - prevBbox.cy);
@@ -167,16 +235,16 @@ export function selectBestPoseCandidate(poses, width = 1, height = 1, context = 
       let minBarDist = Math.hypot(bbox.cx - barPtNorm.x, bbox.cy - barPtNorm.y);
       for (const hid of [LM.L_WRIST, LM.R_WRIST, LM.L_SHOULDER, LM.R_SHOULDER, LM.L_HIP, LM.R_HIP]) {
         const hl = lms[hid];
-        if (!hl || (hl.visibility ?? 1) < VIS_THRESH) continue;
+        if (!hl || (hl.visibility ?? 1) < CAND_VIS_THRESH) continue;
         minBarDist = Math.min(minBarDist, Math.hypot(hl.x - barPtNorm.x, hl.y - barPtNorm.y));
       }
-      score += Math.max(0, 1 - minBarDist * 1.2) * 2.2;
+      score += Math.max(0, 1 - minBarDist * 1.2) * 1.6;
     }
     // Mean core reliability & foreground scale bonus
     let visSum = 0;
     for (const id of CORE_LM_IDS) visSum += Math.min(lms[id]?.visibility ?? 1, lms[id]?.presence ?? 1);
     const meanRel = visSum / CORE_LM_IDS.length;
-    score += Math.min(1.5, spanDiag * 1.5) + meanRel * 1.2;
+    score += Math.min(1.5, spanDiagNorm * 1.5) + meanRel * 1.2;
 
     if (!best || score > best.score) {
       best = { landmarks: lms, bbox, score };
@@ -189,7 +257,7 @@ export function selectBestPoseCandidate(poses, width = 1, height = 1, context = 
 
 export function extractJointMetrics(landmarks, width = 1, height = 1, sideMode = 'auto', options = {}) {
   if (!landmarks || landmarks.length < 33) {
-    return { valid: false, poseStatus: 'not_detected', side: null, confidence: 0, joints: null, angles: null, landmarks: null };
+    return { valid: false, poseStatus: 'not_detected', side: null, confidence: 0, joints: null, jointStatus: null, angles: null, landmarks: null, cameraView: null };
   }
 
   const occ = options.barOcclusionZone || null;
@@ -259,6 +327,16 @@ export function extractJointMetrics(landmarks, width = 1, height = 1, sideMode =
   const heel = pick(LM.L_HEEL, LM.R_HEEL);
   const foot = pick(LM.L_FOOT, LM.R_FOOT);
 
+  // Per-joint explicit observation state (never drop entire frame just because 1 joint is occluded)
+  const statusOf = (p) => {
+    if (!p) return 'undetected';
+    if (isLandmarkReliable(p)) return 'observed';
+    if (p.occluded || ((p.visibility ?? 0) >= 0.18 && (p.visibility ?? 0) < VIS_THRESH && (p.presence ?? 0) >= 0.35)) {
+      return 'occluded';
+    }
+    return 'undetected';
+  };
+
   // D03: Strictly do NOT substitute ankle for midFoot when heel/toe visibility is low
   const midFoot = isLandmarkReliable(heel) && isLandmarkReliable(foot)
     ? { x: (heel.x + foot.x) / 2, y: (heel.y + foot.y) / 2, visibility: Math.min(heel.visibility, foot.visibility), presence: Math.min(heel.presence, foot.presence) }
@@ -309,9 +387,21 @@ export function extractJointMetrics(landmarks, width = 1, height = 1, sideMode =
     : (bodyRegion === 'lower'
       ? [shoulder, hip, knee, ankle].filter((p) => isLandmarkReliable(p)).length
       : reliableCoreCount);
-  const isValid = conf >= VIS_THRESH && (reliableCoreCount >= 3 || regionReliableCount >= 3);
+  const isValid = conf >= 0.38 && (reliableCoreCount >= 2 || regionReliableCount >= 2);
+
+  const jointStatus = {
+    shoulder: statusOf(shoulder),
+    elbow: statusOf(elbow),
+    wrist: statusOf(wrist),
+    hip: statusOf(hip),
+    knee: statusOf(knee),
+    ankle: statusOf(ankle),
+    heel: statusOf(heel),
+    foot: statusOf(foot),
+  };
 
   const bbox = computeNormBbox(landmarks);
+  const cameraView = estimateCameraViewAngle(landmarks, width, height);
   return {
     valid: isValid,
     poseStatus: isValid ? 'valid' : 'not_detected',
@@ -319,6 +409,8 @@ export function extractJointMetrics(landmarks, width = 1, height = 1, sideMode =
     confidence: conf,
     bbox,
     landmarks: pts,
+    jointStatus,
+    cameraView,
     joints: {
       shoulder: isLandmarkReliable(shoulder) ? shoulder : null,
       elbow: isLandmarkReliable(elbow) ? elbow : null,
@@ -384,6 +476,7 @@ export function validatePoseTemporalAndBones(frames, width = 640, height = 480) 
       if (Math.abs(len - med) / med > 0.55) {
         rejectedBoneSpikes++;
         p.joints[def.b] = null;
+        if (p.jointStatus) p.jointStatus[def.b] = 'rejected_outlier';
         if (p.angles) {
           for (const ak of def.angleKeys) p.angles[ak] = null;
         }
@@ -402,6 +495,7 @@ export function validatePoseTemporalAndBones(frames, width = 640, height = 480) 
           if (Math.hypot(curr.x - prev.x, curr.y - prev.y) > diag * 0.22) {
             rejectedJumps++;
             p.joints[jKey] = null;
+            if (p.jointStatus) p.jointStatus[jKey] = 'rejected_outlier';
             if (p.angles) {
               if (jKey === 'elbow' || jKey === 'wrist' || jKey === 'shoulder') {
                 p.angles.elbow = null;
@@ -475,6 +569,7 @@ export function interpolateShortPoseGaps(frames, width = 640, height = 480, maxG
         : (k - (gapStart - 1)) / (i - (gapStart - 1));
 
       const joints = {};
+      const jointStatus = {};
       for (const key of ['shoulder', 'elbow', 'wrist', 'hip', 'knee', 'ankle', 'heel', 'foot', 'midFoot']) {
         const ja = pA.joints?.[key];
         const jb = pB.joints?.[key];
@@ -486,8 +581,10 @@ export function interpolateShortPoseGaps(frames, width = 640, height = 480, maxG
             presence: Math.min(ja.presence ?? 1, jb.presence ?? 1),
             interpolated: true,
           };
+          jointStatus[key] = 'interpolated';
         } else {
           joints[key] = null;
+          jointStatus[key] = 'undetected';
         }
       }
 
@@ -549,6 +646,8 @@ export function interpolateShortPoseGaps(frames, width = 640, height = 480, maxG
         side: pA.side,
         confidence: Math.min(pA.confidence ?? 0.6, pB.confidence ?? 0.6) * 0.9,
         joints,
+        jointStatus,
+        cameraView: pA.cameraView || pB.cameraView || null,
         landmarks,
         angles,
         rawAngles: { ...angles },
@@ -633,14 +732,33 @@ export function summarizePoseMetrics(frames) {
   let poseDisabledCount = 0;
   let poseUnavailableCount = 0;
   let poseFailureCount = 0;
+  const viewVotes = { side_90: 0, oblique_45: 0, front_0: 0 };
+  let lastViewObj = null;
 
   for (const f of frames) {
     const st = resolvePoseStatus(f);
-    if (st === 'valid') poseValidCount++;
-    else if (st === 'skipped') poseSkippedCount++;
+    if (st === 'valid') {
+      poseValidCount++;
+      const cv = f?.pose?.cameraView;
+      if (cv && viewVotes[cv.viewAngle] !== undefined) {
+        viewVotes[cv.viewAngle]++;
+        lastViewObj = cv;
+      }
+    } else if (st === 'skipped') poseSkippedCount++;
     else if (st === 'disabled') poseDisabledCount++;
     else if (st === 'model_unavailable') poseUnavailableCount++;
     else poseFailureCount++;
+  }
+
+  let cameraView = null;
+  const topView = Object.entries(viewVotes).sort((a, b) => b[1] - a[1])[0];
+  if (topView && topView[1] > 0) {
+    const map = {
+      side_90: { viewAngle: 'side_90', labelKo: '측면 ~90°', angle2DReliable: true, noteKo: '시상면 2D 관절각 분석에 적합' },
+      oblique_45: { viewAngle: 'oblique_45', labelKo: '사선 ~45°', angle2DReliable: false, noteKo: '원근 단축으로 2D 관절각 참고용 해석 필요' },
+      front_0: { viewAngle: 'front_0', labelKo: '정면 ~0°', angle2DReliable: false, noteKo: '좌우 비대칭 분석에 유리 (굴곡각 측정 한계)' },
+    };
+    cameraView = { ...map[topView[0]], ratio: lastViewObj?.ratio ?? null, votes: viewVotes };
   }
 
   const poseAttemptedCount = poseValidCount + poseFailureCount;
@@ -652,6 +770,7 @@ export function summarizePoseMetrics(frames) {
     poseDisabledCount,
     poseUnavailableCount,
     poseFailureCount,
+    cameraView,
     minKneeDeg: knee.min,
     maxKneeDeg: knee.max,
     kneeRomDeg: knee.rom,
@@ -789,14 +908,45 @@ export class PoseAIEngine {
     this.error = null;
     this.loading = false;
     this._wasmBlobUrl = null;
+    this._cachedVision = null;
+    this._cachedModelBytes = null;
+    this._runningMode = 'IMAGE';
+    this._lastVideoTsMs = -1;
+    this._needsVideoReset = false;
+    this._roiConsecutiveMisses = 0;
     this._lastLifterBbox = null;
     this._lastSide = null;
     this._roiCanvas = null;
+    this.diagnostics = this._createEmptyDiagnostics('IMAGE');
+  }
+
+  _createEmptyDiagnostics(mode = this._runningMode) {
+    return {
+      runningMode: mode,
+      rawFramesAttempted: 0,
+      rawModelDetectedFrames: 0,
+      rawModelZeroFrames: 0,
+      droppedByCandidateFilterFrames: 0,
+      droppedByJointThresholdFrames: 0,
+      validFrames: 0,
+      videoFallbackToImage: false,
+      lastError: null,
+    };
   }
 
   resetTrackingState() {
     this._lastLifterBbox = null;
     this._lastSide = null;
+    this._roiConsecutiveMisses = 0;
+    if (this._runningMode === 'VIDEO' && this._lastVideoTsMs >= 0) {
+      this._needsVideoReset = true;
+    }
+    this._lastVideoTsMs = -1;
+    this.diagnostics = this._createEmptyDiagnostics(this._runningMode);
+  }
+
+  getDiagnostics() {
+    return { ...this.diagnostics, runningMode: this._runningMode };
   }
 
   getStatusInfo() {
@@ -806,12 +956,74 @@ export class PoseAIEngine {
       available: this.available,
       delegate: this.delegate,
       simdMode: this.simdMode,
+      runningMode: this._runningMode,
       modelVersion: this.modelVersion,
       modelTier: 'lite',
       modelNameKo: 'Pose Landmarker Lite (오프라인 내장)',
       integrityOk: this.integrityOk,
       error: this.error,
     };
+  }
+
+  async _createLandmarkerInstance(vision, modelBytes, delegate, runningMode) {
+    return PoseLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetBuffer: modelBytes,
+        delegate,
+      },
+      runningMode,
+      numPoses: 3,
+      minPoseDetectionConfidence: 0.38,
+      minPosePresenceConfidence: 0.38,
+      minTrackingConfidence: 0.38,
+    });
+  }
+
+  async setRunningMode(mode = 'VIDEO') {
+    const target = mode === 'VIDEO' ? 'VIDEO' : 'IMAGE';
+    if (!this.available || !this.landmarker) {
+      this._runningMode = target;
+      this.diagnostics.runningMode = target;
+      return false;
+    }
+    if (this._runningMode === target && !this._needsVideoReset) {
+      return true;
+    }
+    // Prefer switching via cached buffers when resetting VIDEO graph timestamps cleanly
+    if (this._cachedVision && this._cachedModelBytes && this.delegate) {
+      try {
+        try { this.landmarker.close(); } catch { /* ignore */ }
+        this.landmarker = await this._createLandmarkerInstance(
+          this._cachedVision,
+          this._cachedModelBytes,
+          this.delegate,
+          target
+        );
+        this._runningMode = target;
+        this._lastVideoTsMs = -1;
+        this._needsVideoReset = false;
+        this.diagnostics.runningMode = target;
+        this.statusLabelKo = `활성 (${this.delegate} · ${this.simdMode} · ${target})`;
+        return true;
+      } catch (err) {
+        this.diagnostics.lastError = err?.message || String(err);
+      }
+    }
+    // Fallback: try setOptions if supported
+    if (typeof this.landmarker.setOptions === 'function') {
+      try {
+        await this.landmarker.setOptions({ runningMode: target });
+        this._runningMode = target;
+        this._lastVideoTsMs = -1;
+        this._needsVideoReset = false;
+        this.diagnostics.runningMode = target;
+        this.statusLabelKo = `활성 (${this.delegate} · ${this.simdMode} · ${target})`;
+        return true;
+      } catch (err) {
+        this.diagnostics.lastError = err?.message || String(err);
+      }
+    }
+    return false;
   }
 
   async _loadFromChunks(useSimd, onStatus) {
@@ -864,8 +1076,14 @@ export class PoseAIEngine {
     };
   }
 
-  async init(onStatus = null) {
-    if (this.available && this.landmarker) return true;
+  async init(onStatus = null, options = {}) {
+    const desiredMode = options.runningMode === 'VIDEO' ? 'VIDEO' : (this._runningMode || 'IMAGE');
+    if (this.available && this.landmarker) {
+      if (options.runningMode && (this._runningMode !== desiredMode || this._needsVideoReset)) {
+        await this.setRunningMode(desiredMode);
+      }
+      return true;
+    }
     if (this.loading) return false;
     this.loading = true;
     this.error = null;
@@ -882,24 +1100,20 @@ export class PoseAIEngine {
           const { vision, modelBytes, simdMode } = await this._loadFromChunks(useSimd, onStatus);
           for (const delegate of ['GPU', 'CPU']) {
             try {
-              onStatus?.(`관절 AI 초기화 중 (${delegate} · ${simdMode})…`);
-              this.landmarker = await PoseLandmarker.createFromOptions(vision, {
-                baseOptions: {
-                  modelAssetBuffer: modelBytes,
-                  delegate,
-                },
-                runningMode: 'IMAGE',
-                numPoses: 3,
-                minPoseDetectionConfidence: 0.45,
-                minPosePresenceConfidence: 0.45,
-                minTrackingConfidence: 0.45,
-              });
+              onStatus?.(`관절 AI 초기화 중 (${delegate} · ${simdMode} · ${desiredMode})…`);
+              this.landmarker = await this._createLandmarkerInstance(vision, modelBytes, delegate, desiredMode);
+              this._cachedVision = vision;
+              this._cachedModelBytes = modelBytes;
+              this._runningMode = desiredMode;
+              this._lastVideoTsMs = -1;
+              this._needsVideoReset = false;
               this.delegate = delegate;
               this.simdMode = simdMode;
               this.available = true;
               this.loading = false;
               this.statusCode = 'ready';
-              this.statusLabelKo = `활성 (${delegate} · ${simdMode})`;
+              this.diagnostics = this._createEmptyDiagnostics(desiredMode);
+              this.statusLabelKo = `활성 (${delegate} · ${simdMode} · ${desiredMode})`;
               return true;
             } catch (err) {
               this.error = err?.message || String(err);
@@ -962,30 +1176,76 @@ export class PoseAIEngine {
 
   detect(canvas, width, height, sideMode = 'auto', context = {}) {
     if (!this.available || !this.landmarker) {
-      return { valid: false, poseStatus: 'model_unavailable', side: null, confidence: 0, joints: null, angles: null, landmarks: null };
+      return { valid: false, poseStatus: 'model_unavailable', side: null, confidence: 0, joints: null, jointStatus: null, angles: null, landmarks: null, rawPoseCount: 0, dropReason: 'model_unavailable' };
     }
+    this.diagnostics.rawFramesAttempted++;
     try {
       const prevBbox = context.prevBbox || this._lastLifterBbox;
       const selCtx = { ...context, prevBbox };
       let chosen = null;
+      let rawPoseCount = 0;
 
-      // 1. Adaptive Lifter ROI crop when locked onto lifter
-      if (prevBbox) {
-        const roiPoses = this._runOnRoi(canvas, width, height, prevBbox);
-        if (roiPoses) {
-          chosen = selectBestPoseCandidate(roiPoses, width, height, selCtx);
-        }
-      }
-
-      // 2. Full-frame multi-pose detection fallback
-      if (!chosen) {
-        const result = this.landmarker.detect(canvas);
+      if (this._runningMode === 'VIDEO' && typeof this.landmarker.detectForVideo === 'function') {
+        const rawTs = Number.isFinite(context.timestampMs) ? Math.round(context.timestampMs) : (this._lastVideoTsMs + 33);
+        const tsMs = Math.max(this._lastVideoTsMs + 1, rawTs);
+        const result = this.landmarker.detectForVideo(canvas, tsMs);
+        this._lastVideoTsMs = tsMs;
         const poses = result?.landmarks || [];
-        chosen = selectBestPoseCandidate(poses, width, height, selCtx);
+        rawPoseCount = poses.length;
+        if (rawPoseCount > 0) {
+          this.diagnostics.rawModelDetectedFrames++;
+          chosen = selectBestPoseCandidate(poses, width, height, selCtx);
+        } else {
+          this.diagnostics.rawModelZeroFrames++;
+        }
+      } else {
+        // IMAGE mode: Adaptive Lifter ROI crop with 2-miss escape hatch
+        if (prevBbox) {
+          const roiPoses = this._runOnRoi(canvas, width, height, prevBbox);
+          if (roiPoses && roiPoses.length > 0) {
+            rawPoseCount = roiPoses.length;
+            chosen = selectBestPoseCandidate(roiPoses, width, height, selCtx);
+          }
+          if (!chosen) {
+            this._roiConsecutiveMisses++;
+            if (this._roiConsecutiveMisses >= 2) {
+              this._lastLifterBbox = null;
+              this._roiConsecutiveMisses = 0;
+            }
+          } else {
+            this._roiConsecutiveMisses = 0;
+          }
+        }
+
+        // Full-frame multi-pose detection fallback
+        if (!chosen) {
+          const result = this.landmarker.detect(canvas);
+          const poses = result?.landmarks || [];
+          rawPoseCount = Math.max(rawPoseCount, poses.length);
+          if (poses.length > 0) {
+            chosen = selectBestPoseCandidate(poses, width, height, selCtx);
+          }
+        }
+
+        if (rawPoseCount > 0) this.diagnostics.rawModelDetectedFrames++;
+        else this.diagnostics.rawModelZeroFrames++;
       }
 
       if (!chosen) {
-        return { valid: false, poseStatus: 'not_detected', side: null, confidence: 0, joints: null, angles: null, landmarks: null };
+        const dropReason = rawPoseCount > 0 ? 'candidate_filter' : 'model_zero_poses';
+        if (dropReason === 'candidate_filter') this.diagnostics.droppedByCandidateFilterFrames++;
+        return {
+          valid: false,
+          poseStatus: 'not_detected',
+          side: null,
+          confidence: 0,
+          joints: null,
+          jointStatus: null,
+          angles: null,
+          landmarks: null,
+          rawPoseCount,
+          dropReason,
+        };
       }
 
       const metrics = extractJointMetrics(chosen.landmarks, width, height, sideMode, {
@@ -997,14 +1257,32 @@ export class PoseAIEngine {
       if (metrics.valid && metrics.bbox) {
         this._lastLifterBbox = metrics.bbox;
         if (metrics.side) this._lastSide = metrics.side;
+        this.diagnostics.validFrames++;
+      } else {
+        this.diagnostics.droppedByJointThresholdFrames++;
       }
       return {
         ...metrics,
         lifterBbox: chosen.bbox,
         rejectedCandidates: chosen.rejectedCount || 0,
+        rawPoseCount,
+        dropReason: metrics.valid ? null : 'joint_threshold',
       };
-    } catch {
-      return { valid: false, poseStatus: 'not_detected', side: null, confidence: 0, joints: null, angles: null, landmarks: null };
+    } catch (err) {
+      this.diagnostics.lastError = err?.message || String(err);
+      this.diagnostics.rawModelZeroFrames++;
+      return {
+        valid: false,
+        poseStatus: 'not_detected',
+        side: null,
+        confidence: 0,
+        joints: null,
+        jointStatus: null,
+        angles: null,
+        landmarks: null,
+        rawPoseCount: 0,
+        dropReason: 'exception',
+      };
     }
   }
 
@@ -1019,6 +1297,10 @@ export class PoseAIEngine {
       this._wasmBlobUrl = null;
     }
     this.landmarker = null;
+    this._cachedVision = null;
+    this._cachedModelBytes = null;
+    this._lastVideoTsMs = -1;
+    this._needsVideoReset = false;
     this.available = false;
     this._lastLifterBbox = null;
     this._roiCanvas = null;

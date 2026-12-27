@@ -22,6 +22,48 @@ export function calibrateByPlateDiameter(pxDiameter, plateDiameterMm = 450, refD
   return cal;
 }
 
+export function calibrateByPlateEllipse(majorPx, minorPx, plateDiameterMm = 450, refDims = null) {
+  if (
+    !Number.isFinite(majorPx) || majorPx < 8 ||
+    !Number.isFinite(minorPx) || minorPx < 4 ||
+    !Number.isFinite(plateDiameterMm) || plateDiameterMm <= 0
+  ) {
+    return null;
+  }
+  const maj = Math.max(majorPx, minorPx);
+  const min = Math.min(majorPx, minorPx);
+  const aspectRatio = Math.max(0.25, Math.min(1, min / maj));
+  const obliquityDeg = (Math.acos(aspectRatio) * 180) / Math.PI;
+  const naiveHorizontalErrorPct = aspectRatio > 0.25 ? ((1 / aspectRatio) - 1) * 100 : null;
+  const viewAngle = obliquityDeg <= 15 ? 'side_90' : obliquityDeg <= 55 ? 'oblique_45' : 'front_0';
+  const perspectiveUncertaintyPct = Math.round(Math.max(2, obliquityDeg * 0.28) * 10) / 10;
+  const confidenceLevel = obliquityDeg <= 20 ? 'high' : obliquityDeg <= 45 ? 'moderate' : 'low';
+  const warning = obliquityDeg > 20
+    ? `사선 촬영 추정 (${obliquityDeg.toFixed(0)}°): 타원 장축 기준으로 보정해 수평 단축 오차(약 +${(naiveHorizontalErrorPct ?? 0).toFixed(1)}%)를 줄였습니다. 다만 바벨 이동 중 카메라 거리(깊이) 변화가 있으면 ±${perspectiveUncertaintyPct}% 수준의 불확실성이 남습니다.`
+    : '원판과 추적점 깊이가 다르거나 카메라 각도가 크면 오차가 발생할 수 있습니다.';
+
+  const cal = {
+    mmPerPx: plateDiameterMm / maj,
+    method: 'plate_ellipse',
+    referenceMm: plateDiameterMm,
+    referencePx: maj,
+    majorPx: maj,
+    minorPx: min,
+    aspectRatio,
+    obliquityDeg: Math.round(obliquityDeg * 10) / 10,
+    naiveHorizontalErrorPct: naiveHorizontalErrorPct !== null ? Math.round(naiveHorizontalErrorPct * 10) / 10 : null,
+    viewAngle,
+    perspectiveUncertaintyPct,
+    confidenceLevel,
+    warning,
+  };
+  if (Number.isFinite(refDims?.width) && refDims.width > 0) {
+    cal.refWidth = refDims.width;
+    cal.refHeight = Number.isFinite(refDims.height) && refDims.height > 0 ? refDims.height : null;
+  }
+  return cal;
+}
+
 export function calibrateByTwoPoints(p1, p2, realDistanceMm, refDims = null) {
   if (
     !p1 || !p2 ||
@@ -75,6 +117,12 @@ export function scaleCalibrationForWidth(calibration, targetWidth) {
     referencePx: Number.isFinite(calibration.referencePx)
       ? calibration.referencePx / factor
       : calibration.referencePx,
+    majorPx: Number.isFinite(calibration.majorPx)
+      ? calibration.majorPx / factor
+      : calibration.majorPx,
+    minorPx: Number.isFinite(calibration.minorPx)
+      ? calibration.minorPx / factor
+      : calibration.minorPx,
     refWidth: targetWidth,
     refHeight: Number.isFinite(calibration.refHeight)
       ? Math.round(calibration.refHeight / factor)

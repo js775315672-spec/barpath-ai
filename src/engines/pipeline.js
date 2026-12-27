@@ -10,7 +10,7 @@ import { analyzeBarPath } from './barpath.js';
 import { computeKinematics, computeVBTMetrics, estimateRailAxisFromTrajectory, segmentReps } from './vbt.js';
 import { analyzeBiomechanics } from './biomechanics.js';
 import { analyzeStickingPoints } from './stickingPoint.js';
-import { summarizeLostSegments } from './tracker.js';
+import { summarizeLostSegments, summarizeTrackerDiagnostics } from './tracker.js';
 import { recommendNextSet } from './recommender.js';
 import { evaluateLearningEligibility } from './personalLearning.js';
 import { comparePoseToBaseline, extractRepPoseProfiles } from './poseBaseline.js';
@@ -25,6 +25,8 @@ function clonePose(pose) {
     joints: pose.joints
       ? Object.fromEntries(Object.entries(pose.joints).map(([k, v]) => [k, v ? { ...v } : null]))
       : null,
+    jointStatus: pose.jointStatus ? { ...pose.jointStatus } : null,
+    cameraView: pose.cameraView ? { ...pose.cameraView } : null,
     landmarks: Array.isArray(pose.landmarks) ? pose.landmarks.map((l) => (l ? { ...l } : l)) : pose.landmarks,
   };
 }
@@ -57,6 +59,8 @@ export function runPostProcessing(rawFrames, options = {}) {
     timingQuality = 'exact',
     isDemoVideo = false,
     subjective = null,
+    poseDiagnostics = null,
+    trackerDiagnostics = null,
   } = options;
 
   const exerciseConfig = getExerciseProfile(exerciseId);
@@ -84,10 +88,12 @@ export function runPostProcessing(rawFrames, options = {}) {
     const ov = manualPoseOverrides?.[idx];
     if (ov && clonedPose) {
       if (!clonedPose.joints) clonedPose.joints = {};
+      if (!clonedPose.jointStatus) clonedPose.jointStatus = {};
       if (!clonedPose.angles) clonedPose.angles = {};
       for (const [jKey, pt] of Object.entries(ov)) {
         if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
           clonedPose.joints[jKey] = { x: pt.x, y: pt.y, visibility: 1, presence: 1, manual: true };
+          clonedPose.jointStatus[jKey] = 'observed';
         }
       }
       const j = clonedPose.joints;
@@ -154,6 +160,7 @@ export function runPostProcessing(rawFrames, options = {}) {
   poseSummary.interpolatedPoseFrames = poseInterp.interpolatedFrames;
 
   const lostSummary = summarizeLostSegments(frames);
+  const resolvedTrackerDiag = trackerDiagnostics || summarizeTrackerDiagnostics(frames);
 
   const kinematics = computeKinematics(frames, effectiveCalibration, { railAxis: effectiveRailAxis });
 
@@ -225,6 +232,8 @@ export function runPostProcessing(rawFrames, options = {}) {
     frames,
     lostSummary,
     poseSummary,
+    poseDiagnostics,
+    trackerDiagnostics: resolvedTrackerDiag,
     vbt,
     barpath,
     biomechanics,

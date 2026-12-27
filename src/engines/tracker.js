@@ -400,6 +400,8 @@ export class ZNCCTracker {
     this.prevGray = null;
     this.prevRoiMeta = null;
     this.plateRadiusHint = options.plateRadiusHint ?? null;
+    this.hybridMode = options.hybridMode !== undefined ? Boolean(options.hybridMode) : true;
+    this.plateModel = null;
     this.lastX = null;
     this.lastY = null;
     this.lastValidX = null;
@@ -426,6 +428,7 @@ export class ZNCCTracker {
     if (options.confidenceThreshold !== undefined) this.confidenceThreshold = options.confidenceThreshold;
     if (options.reacquireThreshold !== undefined) this.reacquireThreshold = options.reacquireThreshold;
     if (options.plateRadiusHint !== undefined) this.plateRadiusHint = options.plateRadiusHint;
+    if (options.hybridMode !== undefined) this.hybridMode = Boolean(options.hybridMode);
 
     this.initialized = false;
     this.initError = null;
@@ -433,6 +436,7 @@ export class ZNCCTracker {
     this.anchorTemplate = null;
     this.adaptiveTemplate = null;
     this.anchorRadial = null;
+    this.plateModel = null;
     this.satellites = [];
     this.prevGray = null;
     this.prevRoiMeta = null;
@@ -474,6 +478,29 @@ export class ZNCCTracker {
     this.anchorTemplate = patch;
     this.adaptiveTemplate = { ...patch, data: new Float32Array(patch.data) };
     this.anchorRadial = extractRadialDescriptor(gray, width, height, winCx, winCy, effR);
+
+    // Build geometric plate ellipse model for hybrid identity re-detection
+    if (this.hybridMode) {
+      const ell = detectPlateEllipseAtPoint(gray, width, height, x, y, {
+        minR: Math.max(12, Math.round(effR * 0.85)),
+        maxR: this.plateRadiusHint ? Math.round(this.plateRadiusHint * 1.45) : Math.floor(Math.min(width, height) * 0.32),
+      });
+      if (ell && ell.score >= 0.35) {
+        const modelRad = Math.max(effR, Math.round((ell.rx + ell.ry) * 0.5));
+        this.plateModel = {
+          rx: ell.rx,
+          ry: ell.ry,
+          majorPx: ell.majorPx,
+          minorPx: ell.minorPx,
+          aspectRatio: ell.aspectRatio,
+          obliquityDeg: ell.obliquityDeg,
+          score: ell.score,
+          radialDesc: extractRadialDescriptor(gray, width, height, x, y, Math.min(modelRad, Math.floor(Math.min(width, height) * 0.45))),
+          offsetX: x - ell.x,
+          offsetY: y - ell.y,
+        };
+      }
+    }
 
     // 4 satellite sub-patches at diagonal offsets for occlusion & rotation backup
     const off = Math.round(effR * 0.65);
@@ -834,8 +861,55 @@ export class ZNCCTracker {
 
     const requiredThreshold = isLost ? this.reacquireThreshold : this.confidenceThreshold;
     const passesAnchorCheck = isLost ? bestAnchor >= Math.max(0.55, this.reacquireThreshold - 0.12) : bestAnchor >= 0.36;
+    const weakMatch = !passesAnchorCheck || confidence < Math.max(requiredThreshold, this.confidenceThreshold + 0.14);
 
-    if (!passesAnchorCheck || confidence < requiredThreshold) {
+    // Hybrid Plate-Identity Re-Detection (Method D): runs ONLY when fast ZNCC+LK weakens or loses track
+    let hybridEllipseHit = null;
+    if (this.hybridMode && this.plateModel && (weakMatch || isLost)) {
+      const pm = this.plateModel;
+      const basePredX = Math.max(0, Math.min(fullW - 1, predWinX - offX + this.anchorOffsetX));
+      const basePredY = Math.max(0, Math.min(fullH - 1, predWinY - offY + this.anchorOffsetY));
+      const sRad = isLost
+        ? Math.min(Math.round(this.searchRadius * 2.5), Math.max(bufW, bufH))
+        : Math.min(Math.round(this.searchRadius * 1.35), Math.max(bufW, bufH));
+      const searchBox = {
+        x0: Math.max(0, Math.floor(basePredX - sRad)),
+        y0: Math.max(0, Math.floor(basePredY - sRad)),
+        x1: Math.min(bufW - 1, Math.ceil(basePredX + sRad)),
+        y1: Math.min(bufH - 1, Math.ceil(basePredY + sRad)),
+      };
+      const cands = detectPlateEllipses(gray, bufW, bufH, {
+        expectedRx: pm.rx,
+        expectedRy: pm.ry,
+        searchBox,
+        maxCandidates: 4,
+      });
+      const maxJumpPx = isLost ? Math.max(this.searchRadius * 3.0, Math.hypot(pm.rx, pm.ry) * 2.6) : this.searchRadius * 1.5;
+      const modelRad = Math.max(r, Math.round((pm.rx + pm.ry) * 0.5));
+      let bestHybrid = null;
+      for (const cand of cands) {
+        if (cand.rimConsensus < 0.42) continue;
+        const dist = Math.hypot(cand.x - basePredX, cand.y - basePredY);
+        if (dist > maxJumpPx) continue;
+        const candRad = extractRadialDescriptor(gray, bufW, bufH, cand.x, cand.y, Math.min(modelRad, Math.floor(Math.min(bufW, bufH) * 0.45)));
+        const radSim = pm.radialDesc ? compareRadialDescriptors(pm.radialDesc, candRad) : 0.6;
+        if (radSim < 0.55) continue;
+        // Motion-continuity + rim + radial identity fused score (prevents jumping to distant rack plates)
+        const contBonus = Math.max(0, 1 - dist / Math.max(24, maxJumpPx));
+        const hScore = 0.45 * cand.score + 0.35 * radSim + 0.20 * contBonus;
+        if (!bestHybrid || hScore > bestHybrid.hScore) {
+          bestHybrid = { ...cand, radSim, hScore };
+        }
+      }
+      if (bestHybrid && bestHybrid.hScore >= (isLost ? 0.56 : 0.52)) {
+        // Only override an already-passing ZNCC match if ZNCC was genuinely weak
+        if (!passesAnchorCheck || confidence < requiredThreshold || bestHybrid.hScore > confidence + 0.08) {
+          hybridEllipseHit = bestHybrid;
+        }
+      }
+    }
+
+    if (!hybridEllipseHit && (!passesAnchorCheck || confidence < requiredThreshold)) {
       this.lostStreak++;
       this.velX *= 0.4;
       this.velY *= 0.4;
@@ -843,6 +917,7 @@ export class ZNCCTracker {
         this.kalman.vx *= 0.4;
         this.kalman.vy *= 0.4;
       }
+      const failureStage = !passesAnchorCheck ? 'low_anchor' : 'low_confidence';
       return {
         frameIdx,
         x: null,
@@ -851,41 +926,64 @@ export class ZNCCTracker {
         confidence: Math.max(0, Math.min(1, confidence)),
         anchorScore: Math.max(0, bestAnchor),
         radialScore: bestRadial,
+        ellipseScore: 0,
+        trackerMethodUsed: 'lost',
+        failureStage,
         status: 'lost',
       };
     }
 
-    // Parabolic sub-pixel refinement
-    const refTmpl = bestEval.adaptiveScore > bestEval.anchorScore && !isLost
-      ? this.adaptiveTemplate
-      : this.anchorTemplate;
-    const refCenterScore = Math.max(bestEval.anchorScore, bestEval.adaptiveScore);
-    const { ox, oy } = subPixelOffset(gray, bufW, bufH, refTmpl, finalX, finalY, refCenterScore);
-    let subWinX = finalX + ox;
-    let subWinY = finalY + oy;
+    let globalWinX;
+    let globalWinY;
+    let reportX;
+    let reportY;
+    let trackerMethodUsed;
+    let outConfidence;
+    let ellipseScore = 0;
 
-    // Bounded radial-symmetry plate center refinement (<= 2.0px) when anchor match is strong & centered
-    if (bestAnchor >= 0.72 && bestRadial >= 0.78 && Math.abs(this.anchorOffsetX) < 1 && Math.abs(this.anchorOffsetY) < 1) {
-      const sym = refinePlateCenter(gray, bufW, bufH, subWinX, subWinY, this.plateRadiusHint || r);
-      if (sym.shifted > 0 && sym.shifted <= 2.01) {
-        const symScore = scoreNormalizedPatch(gray, bufW, bufH, this.anchorTemplate, Math.round(sym.x), Math.round(sym.y));
-        if (symScore >= bestAnchor - 0.04) {
-          subWinX = sym.x;
-          subWinY = sym.y;
+    if (hybridEllipseHit) {
+      ellipseScore = hybridEllipseHit.score;
+      reportX = Math.max(0, Math.min(fullW - 1, hybridEllipseHit.x + offX + (this.plateModel?.offsetX || 0)));
+      reportY = Math.max(0, Math.min(fullH - 1, hybridEllipseHit.y + offY + (this.plateModel?.offsetY || 0)));
+      globalWinX = reportX - this.anchorOffsetX;
+      globalWinY = reportY - this.anchorOffsetY;
+      outConfidence = Math.max(0, Math.min(1, Math.max(confidence, hybridEllipseHit.hScore)));
+      trackerMethodUsed = isLost ? 'reacquired_ellipse' : 'hybrid_ellipse';
+    } else {
+      // Parabolic sub-pixel refinement
+      const refTmpl = bestEval.adaptiveScore > bestEval.anchorScore && !isLost
+        ? this.adaptiveTemplate
+        : this.anchorTemplate;
+      const refCenterScore = Math.max(bestEval.anchorScore, bestEval.adaptiveScore);
+      const { ox, oy } = subPixelOffset(gray, bufW, bufH, refTmpl, finalX, finalY, refCenterScore);
+      let subWinX = finalX + ox;
+      let subWinY = finalY + oy;
+
+      // Bounded radial-symmetry plate center refinement (<= 2.0px) when anchor match is strong & centered
+      if (bestAnchor >= 0.72 && bestRadial >= 0.78 && Math.abs(this.anchorOffsetX) < 1 && Math.abs(this.anchorOffsetY) < 1) {
+        const sym = refinePlateCenter(gray, bufW, bufH, subWinX, subWinY, this.plateRadiusHint || r);
+        if (sym.shifted > 0 && sym.shifted <= 2.01) {
+          const symScore = scoreNormalizedPatch(gray, bufW, bufH, this.anchorTemplate, Math.round(sym.x), Math.round(sym.y));
+          if (symScore >= bestAnchor - 0.04) {
+            subWinX = sym.x;
+            subWinY = sym.y;
+          }
         }
       }
-    }
 
-    const globalWinX = subWinX + offX;
-    const globalWinY = subWinY + offY;
-    const reportX = Math.max(0, Math.min(fullW - 1, globalWinX + this.anchorOffsetX));
-    const reportY = Math.max(0, Math.min(fullH - 1, globalWinY + this.anchorOffsetY));
+      globalWinX = subWinX + offX;
+      globalWinY = subWinY + offY;
+      reportX = Math.max(0, Math.min(fullW - 1, globalWinX + this.anchorOffsetX));
+      reportY = Math.max(0, Math.min(fullH - 1, globalWinY + this.anchorOffsetY));
+      outConfidence = Math.max(0, Math.min(1, confidence));
+      trackerMethodUsed = fastAccepted ? 'lk_fast' : (isSubRoi ? 'zncc_roi' : 'zncc_full');
+    }
 
     // Update Kalman + legacy velocity tracker on window center
     if (!isLost && this.lastWinX !== null && this.lastWinY !== null) {
       this.velX = 0.55 * this.velX + 0.45 * (globalWinX - this.lastWinX);
       this.velY = 0.55 * this.velY + 0.45 * (globalWinY - this.lastWinY);
-      const rScale = confidence >= 0.85 ? 0.6 : confidence >= 0.72 ? 1.0 : 2.2;
+      const rScale = outConfidence >= 0.85 ? 0.6 : outConfidence >= 0.72 ? 1.0 : 2.2;
       this.kalman.update(globalWinX, globalWinY, rScale);
     } else {
       this.velX = 0;
@@ -904,13 +1002,16 @@ export class ZNCCTracker {
     this.prevGray = new Float32Array(gray);
     this.prevRoiMeta = { roiX: offX, roiY: offY, roiW: bufW, roiH: bufH };
 
-    // Conservative adaptive template blend (only on strong anchor + radial agreement)
+    // Conservative adaptive template blend (only on strong anchor + radial agreement; NEVER from hybrid ellipse!)
     if (
+      !hybridEllipseHit &&
       this.adaptiveTemplate &&
-      confidence >= this.adaptiveUpdateThreshold &&
+      outConfidence >= this.adaptiveUpdateThreshold &&
       bestAnchor >= 0.72 &&
       bestRadial >= 0.78
     ) {
+      const subWinX = globalWinX - offX;
+      const subWinY = globalWinY - offY;
       const currPatch = extractNormalizedPatch(gray, bufW, bufH, Math.round(subWinX), Math.round(subWinY), r);
       if (currPatch && !currPatch.flat) {
         const alpha = 0.08;
@@ -933,9 +1034,12 @@ export class ZNCCTracker {
       x: reportX,
       y: reportY,
       tracked: true,
-      confidence: Math.max(0, Math.min(1, confidence)),
+      confidence: outConfidence,
       anchorScore: Math.max(0, bestAnchor),
-      radialScore: bestRadial,
+      radialScore: hybridEllipseHit ? hybridEllipseHit.radSim : bestRadial,
+      ellipseScore,
+      trackerMethodUsed,
+      failureStage: null,
       usedLK: Boolean(lkProp.valid),
       usedFastPath: fastAccepted,
       usedROI: Boolean(isSubRoi),
@@ -1067,8 +1171,339 @@ export function summarizeLostSegments(frames) {
 }
 
 /**
+ * Detects an elliptical (or circular) barbell plate rim around (cx, cy) using 36 radial gradient rays.
+ * Supports edge-clipped plates as long as >= 12 rays stay inside frame bounds.
+ */
+export function detectPlateEllipseAtPoint(gray, width, height, cx, cy, opts = {}) {
+  if (!gray || !Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+  const loR = Math.max(8, Math.round(opts.minR ?? 14));
+  const hiR = Math.min(Math.round(opts.maxR ?? Math.min(width, height) * 0.36), Math.max(loR + 4, Math.floor(Math.min(width, height) * 0.45)));
+  if (hiR <= loR) return null;
+
+  const numAngles = 36;
+  const rayRadii = new Array(numAngles).fill(null);
+  const rayGrads = new Float32Array(numAngles);
+  const cosT = new Float32Array(numAngles);
+  const sinT = new Float32Array(numAngles);
+  let visibleRays = 0;
+  let strongRays = 0;
+
+  for (let a = 0; a < numAngles; a++) {
+    const th = (a * Math.PI * 2) / numAngles;
+    const c = Math.cos(th);
+    const s = Math.sin(th);
+    cosT[a] = c;
+    sinT[a] = s;
+
+    let maxInRay = hiR;
+    const stepCheck = Math.max(0.001, Math.abs(c));
+    if (c > 0.01) maxInRay = Math.min(maxInRay, Math.floor((width - 3 - cx) / c));
+    else if (c < -0.01) maxInRay = Math.min(maxInRay, Math.floor((2 - cx) / c));
+    if (s > 0.01) maxInRay = Math.min(maxInRay, Math.floor((height - 3 - cy) / s));
+    else if (s < -0.01) maxInRay = Math.min(maxInRay, Math.floor((2 - cy) / s));
+    void stepCheck;
+    if (maxInRay < loR + 2) continue;
+
+    visibleRays++;
+    let bestG = 0;
+    const candidates = [];
+    for (let r = loR; r <= maxInRay; r += 1) {
+      const ixIn = Math.round(cx + c * (r - 2));
+      const iyIn = Math.round(cy + s * (r - 2));
+      const ixOut = Math.round(cx + c * (r + 2));
+      const iyOut = Math.round(cy + s * (r + 2));
+      if (ixIn < 0 || ixIn >= width || iyIn < 0 || iyIn >= height) continue;
+      if (ixOut < 0 || ixOut >= width || iyOut < 0 || iyOut >= height) continue;
+      const g = Math.abs(gray[iyOut * width + ixOut] - gray[iyIn * width + ixIn]);
+      if (g > bestG) bestG = g;
+      if (g >= 18) candidates.push({ r, g });
+    }
+
+    if (candidates.length > 0 && bestG >= 18) {
+      // Pick the outermost strong rim edge (>= 62% of ray peak) to avoid inner hub holes
+      let chosen = candidates[candidates.length - 1];
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        if (candidates[i].g >= bestG * 0.62) {
+          chosen = candidates[i];
+          break;
+        }
+      }
+      rayRadii[a] = chosen.r;
+      rayGrads[a] = chosen.g;
+      strongRays++;
+    }
+  }
+
+  if (visibleRays < 12 || strongRays < 8) return null;
+
+  // Compute refined center from opposing visible rim pairs (median offset)
+  const dxOffs = [];
+  const dyOffs = [];
+  for (let a = 0; a < numAngles / 2; a++) {
+    const b = a + numAngles / 2;
+    if (rayRadii[a] !== null && rayRadii[b] !== null) {
+      const diff = (rayRadii[a] - rayRadii[b]) * 0.5;
+      dxOffs.push(diff * cosT[a]);
+      dyOffs.push(diff * sinT[a]);
+    }
+  }
+  const med = (arr) => {
+    if (!arr.length) return 0;
+    const s = [...arr].sort((x, y) => x - y);
+    const m = Math.floor(s.length / 2);
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) * 0.5;
+  };
+  const maxShift = Math.max(8, Math.round(hiR * 0.25));
+  const shiftX = Math.max(-maxShift, Math.min(maxShift, med(dxOffs)));
+  const shiftY = Math.max(-maxShift, Math.min(maxShift, med(dyOffs)));
+  const refX = Math.max(0, Math.min(width - 1, cx + shiftX));
+  const refY = Math.max(0, Math.min(height - 1, cy + shiftY));
+
+  // Estimate axis-aligned half-axes (rx, ry) via robust least-squares on (dx^2, dy^2) -> x^2/rx^2 + y^2/ry^2 = 1
+  const hRadii = [];
+  const vRadii = [];
+  for (let a = 0; a < numAngles; a++) {
+    if (rayRadii[a] === null) continue;
+    const px = cx + cosT[a] * rayRadii[a] - refX;
+    const py = cy + sinT[a] * rayRadii[a] - refY;
+    const ac = Math.abs(cosT[a]);
+    const as = Math.abs(sinT[a]);
+    if (ac >= 0.72) hRadii.push(Math.hypot(px, py) / ac * Math.min(1, ac + 0.0) || Math.abs(px));
+    if (as >= 0.72) vRadii.push(Math.abs(py));
+  }
+  // Better direct projection using angle buckets near 0/180 and 90/270 deg
+  const hDirect = [];
+  const vDirect = [];
+  for (let a = 0; a < numAngles; a++) {
+    if (rayRadii[a] === null) continue;
+    const px = Math.abs(cx + cosT[a] * rayRadii[a] - refX);
+    const py = Math.abs(cy + sinT[a] * rayRadii[a] - refY);
+    if (Math.abs(sinT[a]) <= 0.42 && px >= loR * 0.4) hDirect.push(px);
+    if (Math.abs(cosT[a]) <= 0.42 && py >= loR * 0.4) vDirect.push(py);
+  }
+  const allRadii = rayRadii.filter((v) => v !== null);
+  const medAll = med(allRadii);
+  const rx = hDirect.length >= 2 ? med(hDirect) : medAll;
+  const ry = vDirect.length >= 2 ? med(vDirect) : medAll;
+  void hRadii;
+  void vRadii;
+
+  if (!Number.isFinite(rx) || !Number.isFinite(ry) || rx < 6 || ry < 6) return null;
+
+  // Verify ellipse fit residuals across strong rays
+  let inliers = 0;
+  let gradSum = 0;
+  for (let a = 0; a < numAngles; a++) {
+    if (rayRadii[a] === null) continue;
+    const px = cx + cosT[a] * rayRadii[a] - refX;
+    const py = cy + sinT[a] * rayRadii[a] - refY;
+    const normR = Math.hypot(px / rx, py / ry);
+    if (Math.abs(normR - 1) <= 0.22) {
+      inliers++;
+      gradSum += rayGrads[a];
+    }
+  }
+  if (inliers < 8) return null;
+
+  const majorPx = Math.max(rx, ry) * 2;
+  const minorPx = Math.min(rx, ry) * 2;
+  const aspectRatio = Math.max(0.25, Math.min(1, minorPx / Math.max(1, majorPx)));
+  const obliquityDeg = (Math.acos(aspectRatio) * 180) / Math.PI;
+  const rimConsensus = inliers / Math.max(1, visibleRays);
+  const meanGrad = gradSum / Math.max(1, inliers);
+  const score = Math.max(0, Math.min(1, rimConsensus * 0.68 + Math.min(1, meanGrad / 70) * 0.32));
+
+  return {
+    x: refX,
+    y: refY,
+    rx,
+    ry,
+    majorPx,
+    minorPx,
+    aspectRatio,
+    obliquityDeg: Math.round(obliquityDeg * 10) / 10,
+    rimConsensus,
+    hits: inliers,
+    visibleRays,
+    score,
+  };
+}
+
+/**
+ * Method B: Standalone / re-detection elliptical barbell plate detector using Sobel gradient voting.
+ * Supports optional expected (expectedRx, expectedRy) matching (±25%) and sub-frame searchBox.
+ */
+export function detectPlateEllipses(gray, width, height, opts = {}) {
+  if (!gray || width < 32 || height < 32) return [];
+  const maxCandidates = opts.maxCandidates ?? 4;
+  const step = opts.step ?? 2;
+  const sb = opts.searchBox || { x0: 0, y0: 0, x1: width - 1, y1: height - 1 };
+  const bx0 = Math.max(2, Math.floor(sb.x0));
+  const by0 = Math.max(2, Math.floor(sb.y0));
+  const bx1 = Math.min(width - 3, Math.ceil(sb.x1));
+  const by1 = Math.min(height - 3, Math.ceil(sb.y1));
+
+  // Build expected (rx, ry) scale pairs
+  const scales = [];
+  if (Number.isFinite(opts.expectedRx) && Number.isFinite(opts.expectedRy) && opts.expectedRx >= 8 && opts.expectedRy >= 8) {
+    for (const f of [0.85, 1.0, 1.15]) {
+      scales.push({ rx: opts.expectedRx * f, ry: opts.expectedRy * f });
+    }
+  } else {
+    const baseMin = Math.round(Math.min(width, height) * 0.08);
+    const baseMax = Math.round(Math.min(width, height) * 0.24);
+    const baseStep = Math.max(6, Math.round((baseMax - baseMin) / 4));
+    for (let r = baseMin; r <= baseMax; r += baseStep) {
+      scales.push({ rx: r, ry: r });
+      scales.push({ rx: Math.max(8, r * 0.71), ry: r }); // ~45° horizontal foreshortening candidate
+    }
+  }
+
+  const angles = 20;
+  const cosT = new Float32Array(angles);
+  const sinT = new Float32Array(angles);
+  for (let a = 0; a < angles; a++) {
+    const th = (a * Math.PI * 2) / angles;
+    cosT[a] = Math.cos(th);
+    sinT[a] = Math.sin(th);
+  }
+
+  const candidates = [];
+  const sampleStep = Math.max(step, Math.round(Math.min(bx1 - bx0, by1 - by0) / 36));
+
+  for (const sc of scales) {
+    const rx = sc.rx;
+    const ry = sc.ry;
+    const cStep = Math.max(3, Math.min(sampleStep * 2, Math.round(Math.min(rx, ry) * 0.28)));
+    for (let cy = by0; cy <= by1; cy += cStep) {
+      for (let cx = bx0; cx <= bx1; cx += cStep) {
+        let visible = 0;
+        let hits = 0;
+        let gradSum = 0;
+        for (let a = 0; a < angles; a++) {
+          const ex = cx + cosT[a] * rx;
+          const ey = cy + sinT[a] * ry;
+          const nx = cosT[a] / rx;
+          const ny = sinT[a] / ry;
+          const nMag = Math.hypot(nx, ny) || 1;
+          const ux = nx / nMag;
+          const uy = ny / nMag;
+
+          const ixIn = Math.round(ex - ux * 2);
+          const iyIn = Math.round(ey - uy * 2);
+          const ixOut = Math.round(ex + ux * 2);
+          const iyOut = Math.round(ey + uy * 2);
+          if (ixIn < 0 || ixIn >= width || iyIn < 0 || iyIn >= height) continue;
+          if (ixOut < 0 || ixOut >= width || iyOut < 0 || iyOut >= height) continue;
+
+          visible++;
+          const g = Math.abs(gray[iyOut * width + ixOut] - gray[iyIn * width + ixIn]);
+          if (g >= 18) {
+            hits++;
+            gradSum += g;
+          }
+        }
+        if (visible < 8 || hits < 6) continue;
+        const rimConsensus = hits / visible;
+        if (rimConsensus < 0.42) continue;
+        const meanGrad = gradSum / hits;
+        const score = Math.max(0, Math.min(1, rimConsensus * 0.70 + Math.min(1, meanGrad / 75) * 0.30));
+        candidates.push({
+          x: cx,
+          y: cy,
+          rx,
+          ry,
+          majorPx: Math.max(rx, ry) * 2,
+          minorPx: Math.min(rx, ry) * 2,
+          rimConsensus,
+          hits,
+          visible,
+          score,
+        });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const selected = [];
+  for (const c of candidates) {
+    const minDist = Math.max(c.rx, c.ry) * 0.75;
+    if (selected.every((s) => Math.hypot(s.x - c.x, s.y - c.y) > Math.max(minDist, Math.max(s.rx, s.ry) * 0.75))) {
+      // Refine center locally around top NMS hits via fast 1px ellipse check
+      const refined = detectPlateEllipseAtPoint(gray, width, height, c.x, c.y, {
+        minR: Math.max(8, Math.round(Math.min(c.rx, c.ry) * 0.75)),
+        maxR: Math.round(Math.max(c.rx, c.ry) * 1.28),
+      });
+      if (refined && refined.rimConsensus >= 0.42) {
+        selected.push(refined);
+      } else {
+        selected.push(c);
+      }
+      if (selected.length >= maxCandidates) break;
+    }
+  }
+  return selected;
+}
+
+/**
+ * Summarizes per-frame tracker diagnostics (method breakdown, failure stages, mean confidence).
+ */
+export function summarizeTrackerDiagnostics(frames) {
+  const counts = {
+    lk_fast: 0,
+    zncc_roi: 0,
+    zncc_full: 0,
+    hybrid_ellipse: 0,
+    reacquired_ellipse: 0,
+    manual_override: 0,
+    lost: 0,
+    init_failed: 0,
+    other: 0,
+  };
+  const failureStages = {
+    init_failed: 0,
+    low_anchor: 0,
+    low_confidence: 0,
+  };
+  let confSum = 0;
+  let confN = 0;
+  let ellSum = 0;
+  let ellN = 0;
+  let tracked = 0;
+
+  for (const f of frames || []) {
+    if (!f) continue;
+    const m = f.trackerMethodUsed || (f.status === 'init_failed' ? 'init_failed' : (f.status === 'manual_override' ? 'manual_override' : (!f.tracked ? 'lost' : 'other')));
+    if (counts[m] !== undefined) counts[m]++;
+    else counts.other++;
+
+    if (f.tracked) {
+      tracked++;
+      if (Number.isFinite(f.confidence)) { confSum += f.confidence; confN++; }
+    } else {
+      const stage = f.failureStage || (f.status === 'init_failed' ? 'init_failed' : 'low_confidence');
+      if (failureStages[stage] !== undefined) failureStages[stage]++;
+    }
+    if (Number.isFinite(f.ellipseScore) && f.ellipseScore > 0) {
+      ellSum += f.ellipseScore;
+      ellN++;
+    }
+  }
+
+  return {
+    totalFrames: (frames || []).length,
+    trackedFrames: tracked,
+    counts,
+    failureStages,
+    meanTrackedConfidence: confN > 0 ? Math.round((confSum / confN) * 1000) / 1000 : null,
+    meanEllipseScore: ellN > 0 ? Math.round((ellSum / ellN) * 1000) / 1000 : null,
+  };
+}
+
+/**
  * Semi-automatic plate calibration: scans radial edge gradient energy around a user-tapped
  * plate center (cx, cy) to estimate the outer bumper plate radius and diameter in pixels.
+ * V7.0: Also detects elliptical obliquity so 45° oblique plates report their un-foreshortened major axis.
  */
 export function estimatePlateRadiusAtPoint(gray, width, height, cx, cy, minR = 16, maxR = null) {
   if (!gray || !Number.isFinite(cx) || !Number.isFinite(cy)) return null;
@@ -1113,7 +1548,7 @@ export function estimatePlateRadiusAtPoint(gray, width, height, cx, cy, minR = 1
   const peakScore = Math.max(...scores.map((s) => s.score));
   if (peakScore < 10) return null;
 
-  // Prefer the outermost strong ring (>= 70% of peak) so inner hub rings aren't mistaken for the plate rim
+  // Prefer the outermost strong ring (>= 72% of peak) so inner hub rings aren't mistaken for the plate rim
   for (let i = scores.length - 1; i >= 0; i--) {
     if (scores[i].score >= peakScore * 0.72 && scores[i].hits >= 14) {
       best = {
@@ -1134,6 +1569,29 @@ export function estimatePlateRadiusAtPoint(gray, width, height, cx, cy, minR = 1
       score: Math.min(1, top.score / 80),
       hits: top.hits,
     };
+  }
+
+  // Augment with elliptical geometry for oblique camera compensation
+  const ell = detectPlateEllipseAtPoint(gray, width, height, cx, cy, { minR: loR, maxR: hiR });
+  if (ell) {
+    best.rx = ell.rx;
+    best.ry = ell.ry;
+    best.majorPx = ell.majorPx;
+    best.minorPx = ell.minorPx;
+    best.aspectRatio = ell.aspectRatio;
+    best.obliquityDeg = ell.obliquityDeg;
+    best.rimConsensus = ell.rimConsensus;
+    if (ell.aspectRatio < 0.92 && ell.rimConsensus >= 0.45) {
+      best.diameterPx = ell.majorPx;
+      best.radius = ell.majorPx * 0.5;
+    }
+  } else {
+    best.rx = best.radius;
+    best.ry = best.radius;
+    best.majorPx = best.diameterPx;
+    best.minorPx = best.diameterPx;
+    best.aspectRatio = 1;
+    best.obliquityDeg = 0;
   }
   return best;
 }

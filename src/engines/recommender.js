@@ -149,13 +149,34 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
     );
   }
 
+  // Compute expected velocity early so single-rep heavy sets with personal LVP qualify
+  const exactLoadEntry = loadKg !== null
+    ? personalProfile?.avgVelocityByLoad?.find((e) => Math.abs(e.loadKg - loadKg) < 0.01)
+    : null;
+  const expectedVel = exactLoadEntry?.meanVel ?? (
+    loadKg !== null && personalProfile?.lvProfile?.isQualified && personalProfile.lvProfile.predictVelocity
+      ? personalProfile.lvProfile.predictVelocity(loadKg)
+      : null
+  );
+  const singleRepMode = verifiedValidReps.length === 1 && (
+    Number(subjective?.targetReps) === 1 ||
+    subjective?.singleRepSet === true ||
+    expectedVel !== null
+  );
+  if (singleRepMode) {
+    velLoss = null; // NEVER invent 0% velocity loss on a single rep
+    if (meanVel === null && Number.isFinite(verifiedValidReps[0]?.meanConcentricVel)) {
+      meanVel = verifiedValidReps[0].meanConcentricVel;
+    }
+  }
+
   // 2. Strict P0-01 eligibility gates
   if (isMachineRelative && !analysis?.railAxis) {
     missingReasons.push('머신 레일축(A→B)이 확인되지 않아 레일 방향 속도 기반 추천을 보류합니다.');
   }
   if (!calibrated) {
     missingReasons.push('거리 보정이 완료되지 않아 실제 속도(m/s)를 측정할 수 없습니다.');
-    warnings.push('450mm 원판 또는 두 지점 거리 보정을 먼저 완료하세요.');
+    warnings.push('원판 지름 또는 두 지점 거리 보정을 먼저 완료하세요.');
   }
   if (!loadKg) {
     missingReasons.push('사용 중량(kg)이 입력되지 않았습니다.');
@@ -173,12 +194,15 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
       ? `추적 손실(${lostCount}프레임) 또는 불완전 구간으로 검증된 유효 반복이 0회입니다.`
       : '유효하게 완료된 상승 반복이 0회입니다.';
     missingReasons.push(msg);
-  } else if (verifiedValidReps.length < 2) {
+  } else if (verifiedValidReps.length < 2 && !singleRepMode) {
     const suffix = rejectedByCrossCheck > 0 ? ` (원본 프레임 교차 검증으로 ${rejectedByCrossCheck}회 제외됨)` : '';
-    missingReasons.push(`속도손실률 비교에는 검증된 유효 반복이 최소 2회 이상 필요합니다 (현재 ${verifiedValidReps.length}회)${suffix}.`);
+    missingReasons.push(`속도손실률 비교에는 검증된 유효 반복이 최소 2회 이상 필요합니다 (현재 ${verifiedValidReps.length}회)${suffix}. 단일 고중량 반복은 목표 반복 1회 입력 또는 개인 LVP 구축 시 판정합니다.`);
   }
-  if (calibrated && verifiedValidReps.length >= 2 && (meanVel === null || refVel === null || velLoss === null)) {
+  if (calibrated && !singleRepMode && verifiedValidReps.length >= 2 && (meanVel === null || refVel === null || velLoss === null)) {
     missingReasons.push('평균·기준 속도 또는 속도손실률 값이 충분하지 않습니다.');
+  }
+  if (calibrated && singleRepMode && meanVel === null) {
+    missingReasons.push('단일 반복의 평균 상승속도를 측정할 수 없습니다.');
   }
 
   if (missingReasons.length > 0) {
@@ -189,7 +213,7 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
     });
   }
 
-  // 3. Evaluate reliability tier (validReps >= 2 alone does NOT guarantee high reliability!)
+  // 3. Evaluate reliability tier (VBT-first: valid barbell tracking stands on its own without Pose AI)
   const reliabilityReasons = [];
   const hasQualifiedLV = Boolean(personalProfile?.lvProfile?.isQualified);
   const activeCount = personalProfile?.activeCount ?? 0;
@@ -205,8 +229,11 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
     relScore -= 15;
     reliabilityReasons.push(`프레임 교차 검증에서 추적 불량 반복 ${rejectedByCrossCheck}회가 제외되었습니다.`);
   }
-  if (verifiedValidReps.length < 3) {
-    relScore -= 22;
+  if (singleRepMode) {
+    relScore -= 10;
+    reliabilityReasons.push('단일 고중량 반복 기반 판정(속도손실률 미산출)');
+  } else if (verifiedValidReps.length < 3) {
+    relScore -= 25;
     reliabilityReasons.push(`유효 반복 ${verifiedValidReps.length}회로 표본이 적어 속도손실 변동성이 큽니다.`);
   }
   if (trackingSuccessPct !== null && trackingSuccessPct < 92) {
@@ -214,10 +241,10 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
     reliabilityReasons.push(`추적 성공률 ${trackingSuccessPct.toFixed(0)}%로 손실 구간이 포함되어 있습니다.`);
   }
   if (poseValidCount === 0) {
-    relScore -= 18;
-    reliabilityReasons.push('관절 AI 유효 관측이 없어 자세·레버리지 변화는 평가되지 않았습니다.');
-  } else if (poseAttemptedCount > 0 && poseValidCount / poseAttemptedCount < 0.7) {
     relScore -= 10;
+    reliabilityReasons.push('관절 AI 유효 관측이 없어 VBT(바벨 속도·궤적) 단독 기준으로 판정했습니다.');
+  } else if (poseAttemptedCount > 0 && poseValidCount / poseAttemptedCount < 0.7) {
+    relScore -= 6;
     reliabilityReasons.push(`관절 AI 인식률 ${Math.round((poseValidCount / poseAttemptedCount) * 100)}%로 일부 자세 추정 누락이 있습니다.`);
   }
   if (isMachineRelative) {
@@ -258,23 +285,25 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
   const rir = Number.isFinite(subjective?.rir) ? subjective.rir : null;
   const condition = subjective?.condition || null;
 
-  // Match exact load first, else qualified personal LV profile prediction
-  const exactLoadEntry = personalProfile?.avgVelocityByLoad?.find((e) => Math.abs(e.loadKg - loadKg) < 0.01);
-  const expectedVel = exactLoadEntry?.meanVel ?? (
-    personalProfile?.lvProfile?.isQualified && personalProfile.lvProfile.predictVelocity
-      ? personalProfile.lvProfile.predictVelocity(loadKg)
-      : null
-  );
   const velVsBaseline = meanVel !== null && expectedVel !== null && expectedVel > 0
     ? ((meanVel - expectedVel) / expectedVel) * 100
     : null;
+  const mvt = Number.isFinite(exerciseConfig?.mvt) ? exerciseConfig.mvt : 0.18;
+  const velAboveMvt = meanVel !== null ? meanVel - mvt : null;
 
   // Fatigue score (0-100)
   let fatigueScore = 20;
-  if (velLoss >= 35) fatigueScore += 60;
-  else if (velLoss >= 25) fatigueScore += 42;
-  else if (velLoss >= 18) fatigueScore += 25;
-  else if (velLoss >= 10) fatigueScore += 12;
+  if (singleRepMode) {
+    if (velAboveMvt !== null && velAboveMvt <= 0.03) fatigueScore += 62;
+    else if (velAboveMvt !== null && velAboveMvt <= 0.08) fatigueScore += 44;
+    else if (velAboveMvt !== null && velAboveMvt <= 0.16) fatigueScore += 24;
+    else if (velVsBaseline !== null && velVsBaseline <= -12) fatigueScore += 36;
+  } else if (velLoss !== null) {
+    if (velLoss >= 35) fatigueScore += 60;
+    else if (velLoss >= 25) fatigueScore += 42;
+    else if (velLoss >= 18) fatigueScore += 25;
+    else if (velLoss >= 10) fatigueScore += 12;
+  }
 
   if (grindVel !== null && grindVel < 0.22) fatigueScore += 20;
   else if (grindSec !== null && grindSec >= 0.8) fatigueScore += 12;
@@ -330,7 +359,11 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
     reasons.push(`기구 ID [${machineId}] 동일 기구 원판 중량 상대 추천 (실제 저항·자유중량 e1RM 미사용)`);
   }
   reasons.push(`검증 반복 ${verifiedValidReps.length}회 · 평균 상승속도 ${meanVel.toFixed(2)} m/s${peakVel !== null ? ` · 최대 ${peakVel.toFixed(2)} m/s` : ''}`);
-  reasons.push(`속도손실률 ${velLoss.toFixed(1)}% (최고 유효 반복 대비)`);
+  if (singleRepMode) {
+    reasons.push(`단일 고중량 반복 분석: 속도손실 미산출, 개인 기준 속도·MVT(${mvt.toFixed(2)} m/s) 여유(+${Math.max(0, velAboveMvt ?? 0).toFixed(2)} m/s)·스티킹 기반 판정`);
+  } else {
+    reasons.push(`속도손실률 ${velLoss.toFixed(1)}% (최고 유효 반복 대비)`);
+  }
   if (grindVel !== null) {
     reasons.push(`그라인딩 평균 속도 ${grindVel.toFixed(2)} m/s (최장 연속 ${(grindSec ?? 0).toFixed(2)}s)`);
   } else if (!hasStickingData) {
@@ -392,7 +425,7 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
   let deltaKg = 0;
   let summaryKo = '';
 
-  const lowRecovery = restSec !== null && restSec < 120 && velLoss >= 18;
+  const lowRecovery = !singleRepMode && restSec !== null && restSec < 120 && velLoss >= 18;
   const highStickingDur = stickingDurSec !== null && stickingDurSec >= 0.55;
   const missedTarget = targetReps !== null && verifiedValidReps.length < targetReps;
   const lowForm = formScore !== null && formScore < 65;
@@ -402,16 +435,64 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
   const machineIncreaseOk = !isMachineRelative || activeCount >= 2;
   const freeWeightVelOk = isMachineRelative
     ? (velVsBaseline === null || velVsBaseline >= -2)
-    : meanVel >= (exerciseConfig?.mvt ?? 0.15) + 0.18;
+    : meanVel >= mvt + 0.18;
 
-  if ((velLoss >= 35 && (severeGrind || veryLowForm)) || (velLoss >= 30 && highSubjectiveFatigue)) {
+  const stopCondition = singleRepMode
+    ? ((velAboveMvt !== null && velAboveMvt <= 0.03) || (rpe !== null && rpe >= 9.5) || (rir !== null && rir === 0) || fatigueScore >= 80)
+    : ((velLoss >= 35 && (severeGrind || veryLowForm)) || (velLoss >= 30 && highSubjectiveFatigue));
+
+  const decreaseCondition = singleRepMode
+    ? ((velAboveMvt !== null && velAboveMvt <= 0.07) || (velVsBaseline !== null && velVsBaseline <= -12) || fatigueScore >= 65 || lowForm || highStickingDur)
+    : (
+        velLoss >= 25 ||
+        lowForm ||
+        highStickingDur ||
+        lowRecovery ||
+        missedTarget ||
+        (severeGrind && verifiedValidReps.length >= 2) ||
+        (condition === 'fatigued' && velLoss >= 20)
+      );
+
+  const increaseCondition = singleRepMode
+    ? (
+        ((velVsBaseline !== null && velVsBaseline >= 8) || (expectedVel === null && velAboveMvt !== null && velAboveMvt >= 0.24 && (rir === null || rir >= 2))) &&
+        reliabilityTier !== 'low' &&
+        timingQuality === 'exact' &&
+        goal !== 'fatigue' &&
+        formScore !== null && formScore >= 75 &&
+        machineIncreaseOk &&
+        !severeGrind &&
+        !highStickingDur &&
+        condition !== 'fatigued' &&
+        (rpe === null || rpe <= 8)
+      )
+    : (
+        reliabilityTier !== 'low' &&
+        timingQuality === 'exact' &&
+        goal !== 'fatigue' &&
+        goodForm &&
+        machineIncreaseOk &&
+        velLoss < 15 &&
+        !severeGrind &&
+        !highStickingDur &&
+        condition !== 'fatigued' &&
+        (rpe === null || rpe <= 8) &&
+        (velVsBaseline === null || velVsBaseline >= -2) &&
+        freeWeightVelOk
+      );
+
+  if (stopCondition) {
     action = 'stop';
     actionLabelKo = '세트 종료 권장';
-    summaryKo = '속도손실과 그라인딩·일관성(또는 주관 피로) 저하가 동시에 감지되어 휴식 또는 세트 종료를 권장합니다.';
+    summaryKo = singleRepMode
+      ? '단일 반복 속도가 MVT에 근접했거나 주관적 피로가 높아 추가 세트 중단·휴식을 권장합니다.'
+      : '속도손실과 그라인딩·일관성(또는 주관 피로) 저하가 동시에 감지되어 휴식 또는 세트 종료를 권장합니다.';
     return {
       action,
       actionLabelKo,
       recommendationMode: isMachineRelative ? 'machine_relative' : 'free_weight',
+      singleRepMode,
+      vbtOnly: poseValidCount === 0,
       machineId,
       currentLoadKg: loadKg,
       recommendedLoadKg: null,
@@ -453,40 +534,23 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
         ? `기구 [${machineId}] 원판 중량 상대 추천 (실제 저항·자유중량 e1RM과 별개)`
         : '참고용 통계 기반 추천 (유효 반복 2회만으로 정밀 개인화·e1RM 신뢰성이 확정되지는 않습니다)',
     };
-  } else if (
-    velLoss >= 25 ||
-    lowForm ||
-    highStickingDur ||
-    lowRecovery ||
-    missedTarget ||
-    (severeGrind && verifiedValidReps.length >= 2) ||
-    (condition === 'fatigued' && velLoss >= 20)
-  ) {
+  } else if (decreaseCondition) {
     action = 'decrease';
     actionLabelKo = '감량 권장';
-    const pct = velLoss >= 30 || (formScore !== null && formScore < 55) || highStickingDur ? 0.05 : 0.032;
+    const pct = (!singleRepMode && velLoss >= 30) || (formScore !== null && formScore < 55) || highStickingDur ? 0.05 : 0.032;
     deltaKg = -Math.max(plateStep, Math.abs(roundToStep(loadKg * pct, plateStep)));
-    summaryKo = '후반 반복 속도 저하·스티킹 지속·피로 요인이 감지되어 소폭 감량을 권장합니다.';
-  } else if (
-    reliabilityTier !== 'low' &&
-    timingQuality === 'exact' &&
-    goal !== 'fatigue' &&
-    goodForm &&
-    machineIncreaseOk &&
-    velLoss < 15 &&
-    !severeGrind &&
-    !highStickingDur &&
-    condition !== 'fatigued' &&
-    (rpe === null || rpe <= 8) &&
-    (velVsBaseline === null || velVsBaseline >= -2) &&
-    freeWeightVelOk
-  ) {
+    summaryKo = singleRepMode
+      ? '단일 반복 속도가 개인 기준 대비 낮거나 MVT 여유가 부족해 소폭 감량을 권장합니다.'
+      : '후반 반복 속도 저하·스티킹 지속·피로 요인이 감지되어 소폭 감량을 권장합니다.';
+  } else if (increaseCondition) {
     action = 'increase';
     actionLabelKo = '증량 가능';
     deltaKg = loadKg >= 120 ? Math.max(plateStep, roundToStep(loadKg * 0.025, plateStep)) : plateStep;
     summaryKo = isMachineRelative
-      ? `기구 [${machineId}] 동일 기구 기록 대비 속도손실이 낮고 안정적이어서 소폭 원판 증량을 시도할 수 있습니다.`
-      : '속도손실이 낮고 반복 일관성이 안정적이어서 소폭 증량 시도가 가능합니다.';
+      ? `기구 [${machineId}] 동일 기구 기록 대비 속도가 안정적이어서 소폭 원판 증량을 시도할 수 있습니다.`
+      : (singleRepMode
+        ? '단일 고중량 반복 속도가 기준 대비 빠르고 자세 일관성이 양호해 소폭 증량 시도가 가능합니다.'
+        : '속도손실이 낮고 반복 일관성이 안정적이어서 소폭 증량 시도가 가능합니다.');
   } else {
     action = 'maintain';
     actionLabelKo = '유지 권장';
@@ -552,6 +616,8 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
     action,
     actionLabelKo,
     recommendationMode: isMachineRelative ? 'machine_relative' : 'free_weight',
+    singleRepMode,
+    vbtOnly: poseValidCount === 0,
     machineId,
     currentLoadKg: loadKg,
     recommendedLoadKg,

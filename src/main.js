@@ -1,6 +1,6 @@
 import './styles/main.css';
 import { EXERCISE_LIST, getExerciseProfile } from './engines/exerciseProfiles.js';
-import { calibrateByPlateDiameter, calibrateByTwoPoints, scaleCalibrationForWidth } from './engines/calibration.js';
+import { calibrateByPlateDiameter, calibrateByPlateEllipse, calibrateByTwoPoints, scaleCalibrationForWidth } from './engines/calibration.js';
 import { detectPlateCandidates, estimatePlateRadiusAtPoint, extractGrayscale } from './engines/tracker.js';
 import { PoseAIEngine, computeManualAngle } from './engines/poseAI.js';
 import {
@@ -14,6 +14,7 @@ import {
   pickSupportedVideoMimeType,
   prepareVideoElement,
   releaseVideoElement,
+  retrackFromCorrectedFrame,
   seekVideo,
   validatePixelAccess,
   waitForDecodedFrame,
@@ -49,7 +50,7 @@ import { renderAITab } from './ui/aiTab.js';
 import { renderMiniSparklineSVG } from './ui/charts.js';
 import { calculatePlateLoading } from './engines/plateCalculator.js';
 
-const APP_VERSION = '6.1.0';
+const APP_VERSION = '7.0.0';
 const poseEngine = new PoseAIEngine();
 
 const state = {
@@ -57,6 +58,11 @@ const state = {
   memberCode: localStorage.getItem('barpath_member_code') || 'ME-01',
   exerciseId: 'deadlift',
   machineId: '',
+  poseRunningMode: 'VIDEO',
+  manualLifterRoi: null,
+  lifterRoiStart: null,
+  lastPoseDiagnostics: null,
+  lastTrackerDiagnostics: null,
   loadKg: null,
   videoId: null,
   analysisId: null,
@@ -325,7 +331,7 @@ function buildAppShell() {
         <div class="brand">
           <span class="brand-dot" aria-hidden="true"></span>
           <span class="brand-name">BARPATH AI</span>
-          <span class="brand-sub">v6.1 · OFFLINE VBT</span>
+          <span class="brand-sub">v7.0 · VBT CORE</span>
         </div>
         <div class="topbar-controls">
           <select id="selExercise" class="top-select" aria-label="운동 종목 선택">
@@ -537,6 +543,13 @@ function buildAppShell() {
                     <option value="hip">고관절</option>
                     <option value="knee">무릎</option>
                     <option value="ankle">발목</option>
+                  </select>
+                  <button id="btnCorrectTrackFrame" class="btn btn-sm btn-yellow" type="button" title="현재 프레임 원판 중심 수동 보정 후 양방향 재추적">추적점 프레임 보정</button>
+                  <button id="btnModeLifterRoi" class="btn btn-sm" type="button" title="두 번 터치해 운동자 영역 고정">운동자 영역 지정</button>
+                  <button id="btnClearLifterRoi" class="btn btn-sm" type="button">영역 해제</button>
+                  <select id="selPoseRunMode" class="top-select" style="height:29px;" aria-label="관절 AI 실행 모드">
+                    <option value="VIDEO" selected>관절 AI: VIDEO (연속)</option>
+                    <option value="IMAGE">관절 AI: IMAGE (독립)</option>
                   </select>
                   <label class="inline-field">
                     기준(mm)
@@ -1211,6 +1224,8 @@ function recomputeAnalysis() {
     timingQuality: state.timingQuality || 'exact',
     isDemoVideo: state.isDemoVideo,
     subjective: state.subjective,
+    poseDiagnostics: state.lastPoseDiagnostics,
+    trackerDiagnostics: state.lastTrackerDiagnostics,
   });
   if (state.lastAnalysisMeta && state.analysis) {
     state.analysis.analysisMode = state.lastAnalysisMeta.mode;
@@ -1541,7 +1556,8 @@ async function runAnalysis() {
     ? `${Math.round((state.targetPoint.u ?? (state.targetPoint.x / Math.max(1, state.analysisWidth))) * 1000)}_${Math.round((state.targetPoint.v ?? (state.targetPoint.y / Math.max(1, state.analysisHeight))) * 1000)}_${Math.round((state.targetPoint.timeSec ?? 0) * 10)}`
     : 'none';
   const effPoseEnabled = isPreview ? false : Boolean(state.poseAIEnabled);
-  const cacheKey = `${state.videoId}|${state.rotationDeg}|${state.trimStart}|${state.trimEnd ?? 'end'}|${mode}|${tpKey}|p:${effPoseEnabled ? 1 : 0}|s:${state.stabilizationEnabled ? 1 : 0}`;
+  const roiKey = state.manualLifterRoi ? `${Math.round(state.manualLifterRoi.minX * 100)}_${Math.round(state.manualLifterRoi.minY * 100)}` : 'auto';
+  const cacheKey = `${state.videoId}|${state.rotationDeg}|${state.trimStart}|${state.trimEnd ?? 'end'}|${mode}|${tpKey}|p:${effPoseEnabled ? 1 : 0}|pm:${state.poseRunningMode}|lr:${roiKey}|s:${state.stabilizationEnabled ? 1 : 0}`;
   const cached = state.trackingCache.get(cacheKey);
   if (cached && Array.isArray(cached.frames) && cached.frames.length > 0 && !cached.initFailed) {
     state.trackingCacheHits++;
@@ -1621,6 +1637,8 @@ async function runAnalysis() {
       enableStabilization: state.stabilizationEnabled,
       enablePoseAI: effPoseEnabled,
       poseEngine,
+      poseRunningMode: state.poseRunningMode,
+      manualLifterRoi: state.manualLifterRoi,
       sideMode: state.sideMode,
       preferUpper: exCfg.bodyRegion === 'upper',
       bodyRegion: exCfg.bodyRegion,
@@ -1777,6 +1795,8 @@ async function runAnalysis() {
   }
 
   state.rawFrames = res.frames;
+  state.lastPoseDiagnostics = res.poseDiagnostics || null;
+  state.lastTrackerDiagnostics = res.trackerDiagnostics || null;
   state.analysisId = `an_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   state.timingQuality = res.timingQuality || 'exact';
   state.analysisWidth = res.width;
@@ -1806,6 +1826,8 @@ async function runAnalysis() {
       timingQuality: state.timingQuality,
       initFailed: false,
       benchTiming: res.benchTiming || null,
+      poseDiagnostics: state.lastPoseDiagnostics,
+      trackerDiagnostics: state.lastTrackerDiagnostics,
     });
   }
 
@@ -1828,6 +1850,10 @@ async function runAnalysis() {
     progFill.style.width = '100%';
     progPct.textContent = '100%';
     progMsg.textContent = `분석 완료 · ${res.frames.length}프레임 · ${elapsedSec.toFixed(1)}초 (${modeKo}${decTag})`;
+  } else if (state.analysis?.poseSummary?.poseValidCount > 0) {
+    progFill.style.width = '100%';
+    progPct.textContent = '100%';
+    progMsg.textContent = `바벨 초기화 실패 — 원판 재지정 필요 (관절 AI ${state.analysis.poseSummary.poseValidCount}프레임 독립 분석됨)`;
   }
 
   // Auto-save strictly for REAL (non-demo) videos when enabled & valid
@@ -1998,7 +2024,7 @@ function bindCanvasPointerEvents() {
 
   displayCanvas.addEventListener('pointermove', handleMove);
 
-  displayCanvas.addEventListener('pointerup', (ev) => {
+  displayCanvas.addEventListener('pointerup', async (ev) => {
     if (!state.videoUrl || !dragging) return;
     dragging = false;
     const p = getCanvasPointerPos(ev);
@@ -2030,16 +2056,26 @@ function bindCanvasPointerEvents() {
       const est = estimatePlateRadiusAtPoint(gray, w, h, p.x, p.y);
       const refMm = Number(document.getElementById('inpRefMm').value) || 450;
       if (est && est.diameterPx >= 8) {
-        const cal = calibrateByPlateDiameter(est.diameterPx, refMm, { width: w, height: h });
+        const useEllipse = Number.isFinite(est.aspectRatio) && est.aspectRatio < 0.92 && Number.isFinite(est.majorPx) && Number.isFinite(est.minorPx);
+        const cal = useEllipse
+          ? calibrateByPlateEllipse(est.majorPx, est.minorPx, refMm, { width: w, height: h })
+          : calibrateByPlateDiameter(est.diameterPx, refMm, { width: w, height: h });
         if (cal) {
-          state.calibration = { ...cal, method: 'semi_auto_plate', labelKo: '반자동 보정' };
+          state.calibration = {
+            ...cal,
+            method: useEllipse ? 'plate_ellipse' : 'semi_auto_plate',
+            labelKo: useEllipse ? `타원 보정 (${cal.obliquityDeg.toFixed(0)}°)` : '반자동 보정',
+          };
           state.targetPoint = p;
           state.calPoints = [
             { x: p.x - est.radius, y: p.y, u: (p.x - est.radius) / w, v: p.y / h },
             { x: p.x + est.radius, y: p.y, u: (p.x + est.radius) / w, v: p.y / h },
           ];
           document.getElementById('inlineCalBar')?.classList.remove('show');
-          showToast(`반자동 보정 완료: ${refMm}mm ≈ ${Math.round(est.diameterPx)}px (${cal.mmPerPx.toFixed(2)} mm/px)`);
+          const msg = useEllipse
+            ? `타원 보정 완료(${cal.obliquityDeg.toFixed(0)}°): 장축 ${Math.round(est.majorPx)}px (${cal.mmPerPx.toFixed(2)} mm/px)`
+            : `반자동 보정 완료: ${refMm}mm ≈ ${Math.round(est.diameterPx)}px (${cal.mmPerPx.toFixed(2)} mm/px)`;
+          showToast(msg, 3400);
           recomputeAnalysis();
           setToolMode('target');
         }
@@ -2112,6 +2148,49 @@ function bindCanvasPointerEvents() {
       state.manualPoseOverrides[fi][jKey] = { x: p.x, y: p.y };
       recomputeAnalysis();
       showToast(`#${fi} 프레임 [${jKey}] 관절 좌표 수동 보정 완료`);
+    } else if (state.toolMode === 'correct_track') {
+      if (!state.rawFrames || !state.rawFrames.length) {
+        showToast('먼저 영상을 분석한 뒤 추적점 보정을 사용하세요.');
+        return;
+      }
+      const fi = Math.max(0, Math.min(state.rawFrames.length - 1, state.currentFrameIdx));
+      showToast(`#${fi} 프레임 기준 양방향 재추적 중…`, 2500);
+      try {
+        const updated = await retrackFromCorrectedFrame(activeVideo, state.rawFrames, fi, p, {
+          width: state.analysisWidth,
+          height: state.analysisHeight,
+          rotationDeg: state.rotationDeg,
+          patchRadius: state.patchRadius,
+          searchRadius: state.searchRadius,
+        });
+        state.rawFrames = updated;
+        state.lastTrackerDiagnostics = null;
+        recomputeAnalysis();
+        showToast(`#${fi} 프레임 보정 및 양방향 재추적 완료!`);
+      } catch (err) {
+        showToast(`재추적 실패: ${err?.message || err}`, 3500);
+      }
+      setToolMode('target');
+    } else if (state.toolMode === 'lifter_roi') {
+      if (!state.lifterRoiStart) {
+        state.lifterRoiStart = { x: p.x / state.analysisWidth, y: p.y / state.analysisHeight };
+        showToast('운동자 영역 반대쪽 모서리를 터치하세요.');
+      } else {
+        const u2 = p.x / state.analysisWidth;
+        const v2 = p.y / state.analysisHeight;
+        const minX = Math.max(0, Math.min(state.lifterRoiStart.x, u2));
+        const minY = Math.max(0, Math.min(state.lifterRoiStart.y, v2));
+        const maxX = Math.min(1, Math.max(state.lifterRoiStart.x, u2));
+        const maxY = Math.min(1, Math.max(state.lifterRoiStart.y, v2));
+        state.lifterRoiStart = null;
+        if (maxX - minX >= 0.08 && maxY - minY >= 0.08) {
+          state.manualLifterRoi = { minX, minY, maxX, maxY };
+          showToast('운동자 영역이 지정되었습니다. 다음 분석부터 고정됩니다.');
+        } else {
+          showToast('영역이 너무 작습니다. 더 넓게 지정하세요.');
+        }
+        setToolMode('target');
+      }
     } else if (state.toolMode === 'angle') {
       state.manualAnglePts.push(p);
       if (state.manualAnglePts.length > 3) state.manualAnglePts = [p];
@@ -2370,6 +2449,28 @@ function bindUIEvents() {
   });
   document.getElementById('selManualJoint')?.addEventListener('change', (e) => {
     state.manualPoseJoint = e.target.value;
+  });
+  document.getElementById('btnCorrectTrackFrame')?.addEventListener('click', () => {
+    if (!state.rawFrames?.length) {
+      showToast('먼저 영상을 분석한 뒤 추적점 프레임 보정을 사용하세요.');
+      return;
+    }
+    setToolMode('correct_track');
+    showToast(`#${state.currentFrameIdx} 프레임의 원판 중심을 터치하면 양방향 재추적합니다.`);
+  });
+  document.getElementById('btnModeLifterRoi')?.addEventListener('click', () => {
+    state.lifterRoiStart = null;
+    setToolMode('lifter_roi');
+    showToast('운동자 영역의 첫 번째 모서리를 터치하세요.');
+  });
+  document.getElementById('btnClearLifterRoi')?.addEventListener('click', () => {
+    state.manualLifterRoi = null;
+    state.lifterRoiStart = null;
+    showToast('운동자 고정 영역을 해제했습니다 (자동 검출 모드).');
+  });
+  document.getElementById('selPoseRunMode')?.addEventListener('change', (e) => {
+    state.poseRunningMode = e.target.value === 'IMAGE' ? 'IMAGE' : 'VIDEO';
+    showToast(`관절 AI 실행 모드: ${state.poseRunningMode} (${state.poseRunningMode === 'VIDEO' ? '연속 추적' : '독립 프레임'})`);
   });
   document.getElementById('inpLoadKg').addEventListener('input', (e) => {
     const v = Number(e.target.value);
@@ -3127,6 +3228,34 @@ function bindUIEvents() {
     getPlaybackRate: () => state.playbackRate,
     getLastAnalysisBench: () => state.lastAnalysisMeta,
     getCacheHits: () => state.trackingCacheHits,
+    getDiagnostics: () => ({
+      tracker: state.analysis?.trackerDiagnostics || state.lastTrackerDiagnostics || null,
+      pose: state.analysis?.poseDiagnostics || state.lastPoseDiagnostics || poseEngine.getDiagnostics?.() || null,
+      calibration: state.analysis?.calibration || state.calibration || null,
+      poseStatus: poseEngine.getStatusInfo?.() || null,
+      cameraView: state.analysis?.poseSummary?.cameraView || null,
+      recommendation: state.analysis?.recommendation || null,
+    }),
+    setPoseRunningMode: (mode) => {
+      state.poseRunningMode = mode === 'IMAGE' ? 'IMAGE' : 'VIDEO';
+      const sel = document.getElementById('selPoseRunMode');
+      if (sel) sel.value = state.poseRunningMode;
+      return state.poseRunningMode;
+    },
+    retrackFrame: async (frameIdx, x, y) => {
+      if (!state.rawFrames?.length) return null;
+      const updated = await retrackFromCorrectedFrame(activeVideo, state.rawFrames, frameIdx, { x, y }, {
+        width: state.analysisWidth,
+        height: state.analysisHeight,
+        rotationDeg: state.rotationDeg,
+        patchRadius: state.patchRadius,
+        searchRadius: state.searchRadius,
+      });
+      state.rawFrames = updated;
+      state.lastTrackerDiagnostics = null;
+      recomputeAnalysis();
+      return state.analysis?.trackerDiagnostics || null;
+    },
     getAnalysisSummary: () => (state.analysis ? {
       exerciseId: state.analysis.exerciseId,
       machineId: state.analysis.machineId || null,

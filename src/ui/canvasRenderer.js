@@ -235,29 +235,39 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
       targetCtx.restore();
     }
 
-    // 4. MediaPipe 33-point AI Skeleton (Sky Blue) — ONLY when pose.valid === true!
-    const lmOk = (pt) => pt && !pt.occluded && !pt.rejected && (pt.visibility ?? 1) >= 0.52 && (pt.presence ?? 1) >= 0.52;
+    // 4. MediaPipe 33-point AI Skeleton (Observed = Cyan, Interpolated = Amber dashed) — ONLY when pose.valid === true!
+    const lmOk = (pt) => pt && !pt.occluded && !pt.rejected && (pt.visibility ?? 1) >= 0.42 && (pt.presence ?? 1) >= 0.38;
     if (overlays.skeleton && frame?.pose?.valid && frame?.pose?.landmarks) {
       const lms = frame.pose.landmarks;
+      const isFrameInterp = Boolean(frame.pose.interpolated);
       targetCtx.save();
-      targetCtx.strokeStyle = 'rgba(56, 189, 248, 0.88)';
       targetCtx.lineWidth = 2.4 * uiScale;
       for (const [a, b] of POSE_CONNECTIONS) {
         const pa = lms[a];
         const pb = lms[b];
         if (!lmOk(pa) || !lmOk(pb)) continue;
+        const linkInterp = isFrameInterp || Boolean(pa.interpolated || pb.interpolated);
+        targetCtx.strokeStyle = linkInterp ? 'rgba(251, 191, 36, 0.78)' : 'rgba(56, 189, 248, 0.88)';
+        targetCtx.setLineDash(linkInterp ? [4 * uiScale, 3 * uiScale] : []);
         targetCtx.beginPath();
         targetCtx.moveTo(mapX(pa.x), mapY(pa.y));
         targetCtx.lineTo(mapX(pb.x), mapY(pb.y));
         targetCtx.stroke();
       }
-      targetCtx.fillStyle = '#38bdf8';
+      targetCtx.setLineDash([]);
       for (const id of [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]) {
         const p = lms[id];
         if (!lmOk(p)) continue;
+        const ptInterp = isFrameInterp || Boolean(p.interpolated);
         targetCtx.beginPath();
         targetCtx.arc(mapX(p.x), mapY(p.y), 3.4 * uiScale, 0, Math.PI * 2);
+        targetCtx.fillStyle = ptInterp ? '#fbbf24' : '#38bdf8';
         targetCtx.fill();
+        if (ptInterp) {
+          targetCtx.strokeStyle = 'rgba(255,255,255,0.8)';
+          targetCtx.lineWidth = 1.0 * uiScale;
+          targetCtx.stroke();
+        }
       }
       targetCtx.restore();
     }
