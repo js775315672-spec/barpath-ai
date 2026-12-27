@@ -578,6 +578,12 @@ export async function analyzeVideoFrames(video, options) {
   const plateRadiusPx = Number.isFinite(options.plateRadiusPx) ? options.plateRadiusPx : null;
   const poseRunningMode = options.poseRunningMode === 'IMAGE' ? 'IMAGE' : 'VIDEO';
   const manualLifterRoi = options.manualLifterRoi || null;
+  const manualLifterSeed = options.manualLifterSeed || null;
+  const exerciseId = options.exerciseId || 'custom';
+  const enableRotationRescue = options.enableRotationRescue !== undefined ? Boolean(options.enableRotationRescue) : true;
+  if (poseEngine && 'enableRotationRescue' in poseEngine) {
+    poseEngine.enableRotationRescue = enableRotationRescue;
+  }
 
   const tracker = new ZNCCTracker({
     patchRadius: adjPatch,
@@ -654,23 +660,29 @@ export async function analyzeVideoFrames(video, options) {
     }
   };
 
-  const runPoseOnCanvas = (barHint, targetCanvas = canvas, extraCtx = {}) => {
+  const runPoseOnCanvas = async (barHint, targetCanvas = canvas, extraCtx = {}) => {
     const barTracked = extraCtx.barTracked !== undefined
       ? Boolean(extraCtx.barTracked)
       : Boolean(barHint && Number.isFinite(barHint.x) && Number.isFinite(barHint.y));
     const barPoint = barTracked && barHint && Number.isFinite(barHint.x) && Number.isFinite(barHint.y)
       ? barHint
       : null;
-    const det = poseEngine.detect(targetCanvas, width, height, sideMode, {
+    const poseCtx = {
       barPoint,
       barTracked,
       prevBbox: lastPoseBbox,
       manualLifterRoi,
+      manualLifterSeed,
+      exerciseId,
+      enableRotationRescue,
       preferUpper,
       bodyRegion: effBodyRegion,
       timestampMs: extraCtx.timestampMs,
       barOcclusionZone: barPoint && plateRadiusPx ? { x: barPoint.x, y: barPoint.y, radius: plateRadiusPx } : null,
-    });
+    };
+    const det = typeof poseEngine.detectWithRescue === 'function'
+      ? await poseEngine.detectWithRescue(targetCanvas, width, height, sideMode, poseCtx)
+      : poseEngine.detect(targetCanvas, width, height, sideMode, poseCtx);
     if (det?.valid && det.bbox) lastPoseBbox = det.bbox;
     return { ...det, poseStatus: det?.valid ? 'valid' : 'not_detected' };
   };
@@ -905,7 +917,7 @@ export async function analyzeVideoFrames(video, options) {
             let poseObj = makeEmptyPose(initPoseStatus);
             if (wantPoseNow) {
               const tp = nowMs();
-              poseObj = runPoseOnCanvas(null, canvas, { barTracked: false, timestampMs: Math.round(reqT * 1000) });
+              poseObj = await runPoseOnCanvas(null, canvas, { barTracked: false, timestampMs: Math.round(reqT * 1000) });
               poseMs += nowMs() - tp;
             }
             wcGrayCache[i] = { gray: pxRes.gray, reqT, actualTime: ptsSec, seekTimedOut: false, isDuplicateFrame: isDup, pose: poseObj };
@@ -933,7 +945,7 @@ export async function analyzeVideoFrames(video, options) {
             const tp = nowMs();
             const hasTracked = tracker.lastValidX !== null && tracker.lostStreak === 0;
             const bh = hasTracked ? { x: tracker.lastValidX, y: tracker.lastValidY } : null;
-            poseObj = runPoseOnCanvas(bh, canvas, { barTracked: hasTracked, timestampMs: Math.round(reqT * 1000) });
+            poseObj = await runPoseOnCanvas(bh, canvas, { barTracked: hasTracked, timestampMs: Math.round(reqT * 1000) });
             poseMs += nowMs() - tp;
           }
 
@@ -1052,7 +1064,7 @@ export async function analyzeVideoFrames(video, options) {
           let poseObj = makeEmptyPose(initPoseStatus);
           if (doPoseInPhase1 && (i % poseStride === 0)) {
             const tp = nowMs();
-            poseObj = runPoseOnCanvas(null, canvas, { barTracked: false, timestampMs: Math.round(reqT * 1000) });
+            poseObj = await runPoseOnCanvas(null, canvas, { barTracked: false, timestampMs: Math.round(reqT * 1000) });
             poseMs += nowMs() - tp;
           }
           grayCache[i] = { gray: pxRes.gray, reqT, actualTime, seekTimedOut: seekRes.timedOut, isDuplicateFrame: isDup, pose: poseObj };
@@ -1089,7 +1101,7 @@ export async function analyzeVideoFrames(video, options) {
           const tp = nowMs();
           const hasTracked = tracker.lastValidX !== null && tracker.lostStreak === 0;
           const bh = hasTracked ? { x: tracker.lastValidX, y: tracker.lastValidY } : null;
-          poseObj = runPoseOnCanvas(bh, canvas, { barTracked: hasTracked, timestampMs: Math.round(reqT * 1000) });
+          poseObj = await runPoseOnCanvas(bh, canvas, { barTracked: hasTracked, timestampMs: Math.round(reqT * 1000) });
           poseMs += nowMs() - tp;
         }
 
@@ -1251,7 +1263,7 @@ export async function analyzeVideoFrames(video, options) {
             }
             const barTracked = Boolean(f?.tracked && Number.isFinite(f.rawX) && Number.isFinite(f.rawY));
             const bh = barTracked ? { x: f.rawX, y: f.rawY } : null;
-            f.pose = runPoseOnCanvas(bh, srcCanvas, {
+            f.pose = await runPoseOnCanvas(bh, srcCanvas, {
               barTracked,
               timestampMs: Math.round((Number.isFinite(f.time) ? f.time : k / safeFps) * 1000),
             });
@@ -1296,7 +1308,7 @@ export async function analyzeVideoFrames(video, options) {
             drawVideoFrameRotated(ctx, sourceObj, width, height, overrideRotDeg);
             const barTracked = Boolean(f?.tracked && Number.isFinite(f.rawX) && Number.isFinite(f.rawY));
             const bh = barTracked ? { x: f.rawX, y: f.rawY } : null;
-            f.pose = runPoseOnCanvas(bh, canvas, {
+            f.pose = await runPoseOnCanvas(bh, canvas, {
               barTracked,
               timestampMs: Math.round((Number.isFinite(f.time) ? f.time : k / safeFps) * 1000),
             });

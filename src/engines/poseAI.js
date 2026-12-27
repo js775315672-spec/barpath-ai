@@ -8,6 +8,13 @@
 
 import { PoseLandmarker } from '@mediapipe/tasks-vision';
 import { computeMean, computeMedian, oneEuroSmoothSeries, savitzkyGolaySmooth } from './signal.js';
+import {
+  computeTorsoRgbHistogram,
+  histogramSimilarity,
+  makePoseThumbnail,
+  trackJointOpticalFlow,
+  warpCanvasForPose,
+} from './poseFlow.js';
 
 export const POSE_CONNECTIONS = [
   [11, 12], [11, 13], [13, 15], [12, 14], [14, 16],
@@ -43,7 +50,7 @@ export function isLandmarkReliable(pt, thresh = VIS_THRESH) {
   return true;
 }
 
-function angleDeg(a, b, c) {
+function angleDeg(a, b, c, minSegPx = 1e-5) {
   if (!isLandmarkReliable(a) || !isLandmarkReliable(b) || !isLandmarkReliable(c)) return null;
   const abx = a.x - b.x;
   const aby = a.y - b.y;
@@ -51,7 +58,7 @@ function angleDeg(a, b, c) {
   const cby = c.y - b.y;
   const magA = Math.hypot(abx, aby);
   const magC = Math.hypot(cbx, cby);
-  if (magA < 1e-5 || magC < 1e-5) return null;
+  if (Math.min(magA, magC) < minSegPx) return null;
   const cos = Math.max(-1, Math.min(1, (abx * cbx + aby * cby) / (magA * magC)));
   return (Math.acos(cos) * 180) / Math.PI;
 }
@@ -101,6 +108,89 @@ function bboxIoU(a, b) {
   const areaA = Math.max(1e-6, a.w * a.h);
   const areaB = Math.max(1e-6, b.w * b.h);
   return inter / (areaA + areaB - inter);
+}
+
+/**
+ * Athlete Identity Tracker adapted from BARPATH Pose Lab v1.
+ * Uses torso 64-bin RGB histogram similarity, spatial displacement, scale consistency,
+ * optional manual seed/ROI lock, and abstains on ambiguous close-scoring swaps.
+ */
+export class AthleteIdentityTracker {
+  constructor(width = 640, height = 480, seedPx = null, manualRoiNorm = null) {
+    this.width = width > 0 ? width : 640;
+    this.height = height > 0 ? height : 480;
+    this.diag = Math.hypot(this.width, this.height);
+    this.seed = seedPx && Number.isFinite(seedPx.x) && Number.isFinite(seedPx.y) ? seedPx : null;
+    this.manualRoi = manualRoiNorm && Number.isFinite(manualRoiNorm.minX) && Number.isFinite(manualRoiNorm.maxX)
+      ? {
+          x: manualRoiNorm.minX * this.width,
+          y: manualRoiNorm.minY * this.height,
+          w: Math.max(1, (manualRoiNorm.maxX - manualRoiNorm.minX) * this.width),
+          h: Math.max(1, (manualRoiNorm.maxY - manualRoiNorm.minY) * this.height),
+        }
+      : null;
+    this.reference = null;
+    this.lock = null;
+  }
+
+  _center(b) {
+    return { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+  }
+
+  _inside(pt, box, pad = 0) {
+    return pt.x >= box.x - pad && pt.x <= box.x + box.w + pad && pt.y >= box.y - pad && pt.y <= box.y + box.h + pad;
+  }
+
+  choose(boxes, thumb = null) {
+    if (!Array.isArray(boxes) || boxes.length === 0) return null;
+    const rated = [];
+    const fallbackCenter = this.seed || (this.manualRoi ? this._center(this.manualRoi) : { x: this.width / 2, y: this.height / 2 });
+
+    for (const b of boxes) {
+      if (!b || !Number.isFinite(b.x) || !Number.isFinite(b.y) || !Number.isFinite(b.w) || !Number.isFinite(b.h)) continue;
+      const a = this.lock;
+      const feature = thumb ? computeTorsoRgbHistogram(b, thumb) : null;
+      const bc = this._center(b);
+      const d = a ? Math.hypot(this._center(a).x - bc.x, this._center(a).y - bc.y) / this.diag : 0;
+
+      if (!a && this.seed && !this._inside(this.seed, b, 0.04 * this.diag)) continue;
+      if (!a && this.manualRoi && !this._inside(bc, this.manualRoi, 0.08 * this.diag)) continue;
+
+      const match = a && this.reference && feature ? histogramSimilarity(this.reference, feature) : 1;
+      const area = Math.max(1, b.w * b.h);
+      const lockArea = a ? Math.max(1, a.w * a.h) : area;
+
+      if (a && (d > 0.32 || match < 0.17 || (d > 0.15 && match < 0.40) || area < lockArea * 0.16)) {
+        continue;
+      }
+
+      const rawScore = Number.isFinite(b.score) ? b.score : 0.7;
+      const centerDist = Math.hypot(bc.x - fallbackCenter.x, bc.y - fallbackCenter.y) / this.diag;
+      const score = a
+        ? 0.28 * rawScore + 0.44 * match + 0.28 * Math.max(0, 1 - d * 3)
+        : rawScore * Math.sqrt(area) * Math.max(0.1, 1 - 0.5 * centerDist);
+      rated.push({ b, score, feature, match, d });
+    }
+
+    rated.sort((x, y) => y.score - x.score);
+    if (rated.length === 0) return null;
+
+    if (this.lock && rated.length > 1) {
+      const c0 = this._center(rated[0].b);
+      const c1 = this._center(rated[1].b);
+      const sep = Math.hypot(c0.x - c1.x, c0.y - c1.y);
+      if (rated[0].score - rated[1].score < 0.045 && sep > 0.07 * this.diag) {
+        return { ambiguous: true, candidates: rated.slice(0, 2) };
+      }
+    }
+    return rated[0];
+  }
+
+  accept(item) {
+    if (!item?.b) return;
+    if (!this.reference && item.feature) this.reference = item.feature;
+    this.lock = item.b;
+  }
 }
 
 /**
@@ -342,30 +432,31 @@ export function extractJointMetrics(landmarks, width = 1, height = 1, sideMode =
     ? { x: (heel.x + foot.x) / 2, y: (heel.y + foot.y) / 2, visibility: Math.min(heel.visibility, foot.visibility), presence: Math.min(heel.presence, foot.presence) }
     : null;
 
-  const lKnee = angleDeg(pts[LM.L_HIP], pts[LM.L_KNEE], pts[LM.L_ANKLE]);
-  const rKnee = angleDeg(pts[LM.R_HIP], pts[LM.R_KNEE], pts[LM.R_ANKLE]);
-  const lHip = angleDeg(pts[LM.L_SHOULDER], pts[LM.L_HIP], pts[LM.L_KNEE]);
-  const rHip = angleDeg(pts[LM.R_SHOULDER], pts[LM.R_HIP], pts[LM.R_KNEE]);
-  const lShoulder = angleDeg(pts[LM.L_ELBOW], pts[LM.L_SHOULDER], pts[LM.L_HIP]);
-  const rShoulder = angleDeg(pts[LM.R_ELBOW], pts[LM.R_SHOULDER], pts[LM.R_HIP]);
-  const lElbow = angleDeg(pts[LM.L_SHOULDER], pts[LM.L_ELBOW], pts[LM.L_WRIST]);
-  const rElbow = angleDeg(pts[LM.R_SHOULDER], pts[LM.R_ELBOW], pts[LM.R_WRIST]);
+  const minSegPx = width >= 32 && height >= 32 ? 0.025 * Math.min(width, height) : 1e-5;
+  const lKnee = angleDeg(pts[LM.L_HIP], pts[LM.L_KNEE], pts[LM.L_ANKLE], minSegPx);
+  const rKnee = angleDeg(pts[LM.R_HIP], pts[LM.R_KNEE], pts[LM.R_ANKLE], minSegPx);
+  const lHip = angleDeg(pts[LM.L_SHOULDER], pts[LM.L_HIP], pts[LM.L_KNEE], minSegPx);
+  const rHip = angleDeg(pts[LM.R_SHOULDER], pts[LM.R_HIP], pts[LM.R_KNEE], minSegPx);
+  const lShoulder = angleDeg(pts[LM.L_ELBOW], pts[LM.L_SHOULDER], pts[LM.L_HIP], minSegPx);
+  const rShoulder = angleDeg(pts[LM.R_ELBOW], pts[LM.R_SHOULDER], pts[LM.R_HIP], minSegPx);
+  const lElbow = angleDeg(pts[LM.L_SHOULDER], pts[LM.L_ELBOW], pts[LM.L_WRIST], minSegPx);
+  const rElbow = angleDeg(pts[LM.R_SHOULDER], pts[LM.R_ELBOW], pts[LM.R_WRIST], minSegPx);
 
   const pelvisTiltPx = isLandmarkReliable(pts[LM.L_HIP]) && isLandmarkReliable(pts[LM.R_HIP])
     ? pts[LM.L_HIP].y - pts[LM.R_HIP].y
     : null;
 
   const angles = {
-    shoulder: angleDeg(elbow, shoulder, hip),
-    elbow: angleDeg(shoulder, elbow, wrist),
-    wristAlign: angleDeg(elbow, wrist, index),
+    shoulder: angleDeg(elbow, shoulder, hip, minSegPx),
+    elbow: angleDeg(shoulder, elbow, wrist, minSegPx),
+    wristAlign: angleDeg(elbow, wrist, index, minSegPx),
     upperArmDeg: angleFromVerticalDeg(shoulder, elbow),
     forearmVerticalDeg: angleFromVerticalDeg(wrist, elbow),
     trunkLean: angleFromVerticalDeg(shoulder, hip),
-    hip: angleDeg(shoulder, hip, knee),
-    knee: angleDeg(hip, knee, ankle),
+    hip: angleDeg(shoulder, hip, knee, minSegPx),
+    knee: angleDeg(hip, knee, ankle, minSegPx),
     shinInclination: angleFromVerticalDeg(knee, ankle),
-    ankle: angleDeg(knee, ankle, foot),
+    ankle: angleDeg(knee, ankle, foot, minSegPx),
     pelvisTiltPx,
     leftElbow: lElbow,
     rightElbow: rElbow,
@@ -459,11 +550,56 @@ export function validatePoseTemporalAndBones(frames, width = 640, height = 480) 
 
   let rejectedBoneSpikes = 0;
   let rejectedJumps = 0;
+  let rejectedSideSwaps = 0;
   let prevJoints = null;
+  let prevLandmarks = null;
+  let prevTime = null;
+
+  const bilateralPairs = [
+    { key: 'shoulder', l: LM.L_SHOULDER, r: LM.R_SHOULDER, angleKeys: ['shoulder', 'upperArmDeg', 'trunkLean', 'leftShoulder', 'rightShoulder', 'shoulderAsymmetry'] },
+    { key: 'elbow', l: LM.L_ELBOW, r: LM.R_ELBOW, angleKeys: ['elbow', 'shoulder', 'upperArmDeg', 'forearmVerticalDeg', 'leftElbow', 'rightElbow', 'elbowAsymmetry'] },
+    { key: 'wrist', l: LM.L_WRIST, r: LM.R_WRIST, angleKeys: ['elbow', 'forearmVerticalDeg', 'wristAlign', 'leftElbow', 'rightElbow', 'elbowAsymmetry'] },
+    { key: 'hip', l: LM.L_HIP, r: LM.R_HIP, angleKeys: ['hip', 'trunkLean', 'knee', 'hipAsymmetry'] },
+    { key: 'knee', l: LM.L_KNEE, r: LM.R_KNEE, angleKeys: ['knee', 'hip', 'shinInclination', 'kneeAsymmetry'] },
+    { key: 'ankle', l: LM.L_ANKLE, r: LM.R_ANKLE, angleKeys: ['ankle', 'knee', 'shinInclination'] },
+  ];
 
   for (let i = 0; i < frames.length; i++) {
     const p = frames[i]?.pose;
     if (!p?.valid || !p.joints) continue;
+    const currTime = Number.isFinite(frames[i]?.time) ? frames[i].time : null;
+    const dt = prevTime !== null && currTime !== null ? currTime - prevTime : null;
+
+    // 1b. Simultaneous bilateral Left/Right swap guard (Pose Lab v1 adapted)
+    if (prevLandmarks && Array.isArray(p.landmarks) && p.landmarks.length >= 33 && (dt === null || (dt > 0 && dt < 0.26))) {
+      for (const pair of bilateralPairs) {
+        const pl = prevLandmarks[pair.l];
+        const pr = prevLandmarks[pair.r];
+        const cl = p.landmarks[pair.l];
+        const cr = p.landmarks[pair.r];
+        if (!isLandmarkReliable(pl) || !isLandmarkReliable(pr) || !isLandmarkReliable(cl) || !isLandmarkReliable(cr)) continue;
+        const dLL = Math.hypot(cl.x - pl.x, cl.y - pl.y);
+        const dLR = Math.hypot(cl.x - pr.x, cl.y - pr.y);
+        const dRL = Math.hypot(cr.x - pl.x, cr.y - pl.y);
+        const dRR = Math.hypot(cr.x - pr.x, cr.y - pr.y);
+        const swapLR = dLL > 0.07 * diag && dLR < dLL * 0.24 && dRL < dLL * 0.33;
+        const swapRL = dRR > 0.07 * diag && dRL < dRR * 0.24 && dLR < dRR * 0.33;
+        if (swapLR || swapRL) {
+          rejectedSideSwaps++;
+          cl.rejected = true;
+          cr.rejected = true;
+          p.joints[pair.key] = null;
+          if (p.jointStatus) p.jointStatus[pair.key] = 'side_ambiguous';
+          if (p.angles) {
+            for (const ak of pair.angleKeys) p.angles[ak] = null;
+          }
+          if (p.rawAngles) {
+            for (const ak of pair.angleKeys) p.rawAngles[ak] = null;
+          }
+          p.warnings = Array.isArray(p.warnings) ? [...p.warnings, 'side-ambiguous'] : ['side-ambiguous'];
+        }
+      }
+    }
 
     // 2. Reject bone-length spikes (> 55% deviation from median length)
     for (const def of segDefs) {
@@ -517,10 +653,44 @@ export function validatePoseTemporalAndBones(frames, width = 640, height = 480) 
       p.poseStatus = 'not_detected';
     } else {
       prevJoints = { ...p.joints };
+      prevLandmarks = Array.isArray(p.landmarks) ? p.landmarks.map((l) => (l ? { ...l } : l)) : null;
+      prevTime = currTime;
     }
   }
 
-  return { rejectedBoneSpikes, rejectedJumps, medLengths };
+  return { rejectedBoneSpikes, rejectedJumps, rejectedSideSwaps, medLengths };
+}
+
+/**
+ * Computes PTS-gated 2D joint angular velocities (deg/s).
+ * Strictly breaks across gaps > 260ms, <= 1ms, or side switches (never fabricates across gaps).
+ */
+export function computePoseAngularVelocities(frames) {
+  const keys = ['knee', 'hip', 'elbow', 'shoulder', 'ankle', 'trunkLean'];
+  let prevFrame = null;
+  for (const f of frames) {
+    const p = f?.pose;
+    if (!p?.valid || !p.angles) {
+      if (p) p.omegaDegSec = Object.fromEntries(keys.map((k) => [k, null]));
+      continue;
+    }
+    const omega = {};
+    const dt = prevFrame && Number.isFinite(f.time) && Number.isFinite(prevFrame.time)
+      ? f.time - prevFrame.time
+      : null;
+    const canDiff = Boolean(prevFrame && dt !== null && dt > 0.001 && dt <= 0.26 && prevFrame.pose.side === p.side);
+    for (const k of keys) {
+      const curr = p.angles[k] ?? p.rawAngles?.[k];
+      const prev = prevFrame?.pose?.angles?.[k] ?? prevFrame?.pose?.rawAngles?.[k];
+      if (canDiff && Number.isFinite(curr) && Number.isFinite(prev)) {
+        omega[k] = Math.round(((curr - prev) / dt) * 100) / 100;
+      } else {
+        omega[k] = null;
+      }
+    }
+    p.omegaDegSec = omega;
+    prevFrame = f;
+  }
 }
 
 function isInsideFrame(pt, width, height) {
@@ -917,6 +1087,17 @@ export class PoseAIEngine {
     this._lastLifterBbox = null;
     this._lastSide = null;
     this._roiCanvas = null;
+    this._warpCanvas = null;
+    this._thumbCanvas = null;
+    this._rescueLandmarker = null;
+    this._identity = null;
+    this._prevThumb = null;
+    this._prevValidPose = null;
+    this._prevValidTime = null;
+    this.enableRotationRescue = true;
+    this._consecutiveRescueMisses = 0;
+    this._rescueCooldown = 0;
+    this._lastSuccessRescueDeg = null;
     this.diagnostics = this._createEmptyDiagnostics('IMAGE');
   }
 
@@ -928,6 +1109,10 @@ export class PoseAIEngine {
       rawModelZeroFrames: 0,
       droppedByCandidateFilterFrames: 0,
       droppedByJointThresholdFrames: 0,
+      droppedByIdConflictFrames: 0,
+      rotationRescueAttempts: 0,
+      rotationRescueHits: 0,
+      flowEstimatedJoints: 0,
       validFrames: 0,
       videoFallbackToImage: false,
       lastError: null,
@@ -938,6 +1123,13 @@ export class PoseAIEngine {
     this._lastLifterBbox = null;
     this._lastSide = null;
     this._roiConsecutiveMisses = 0;
+    this._identity = null;
+    this._prevThumb = null;
+    this._prevValidPose = null;
+    this._prevValidTime = null;
+    this._consecutiveRescueMisses = 0;
+    this._rescueCooldown = 0;
+    this._lastSuccessRescueDeg = null;
     if (this._runningMode === 'VIDEO' && this._lastVideoTsMs >= 0) {
       this._needsVideoReset = true;
     }
@@ -1140,38 +1332,256 @@ export class PoseAIEngine {
     }
   }
 
+  _ensureCanvas(key, w, h) {
+    if (!this[key]) {
+      if (typeof OffscreenCanvas !== 'undefined') this[key] = new OffscreenCanvas(w, h);
+      else if (typeof document !== 'undefined') this[key] = document.createElement('canvas');
+      else return null;
+    }
+    this[key].width = w;
+    this[key].height = h;
+    return this[key];
+  }
+
   _runOnRoi(canvas, width, height, prevBbox) {
-    if (!prevBbox || typeof document === 'undefined') return null;
+    if (!prevBbox || (typeof OffscreenCanvas === 'undefined' && typeof document === 'undefined')) return null;
     const srcW = canvas.width || width;
     const srcH = canvas.height || height;
     const padX = Math.max(0.10, prevBbox.w * 0.35);
     const padY = Math.max(0.10, prevBbox.h * 0.30);
-    const rx0 = Math.max(0, Math.floor((prevBbox.minX - padX) * srcW));
-    const ry0 = Math.max(0, Math.floor((prevBbox.minY - padY) * srcH));
-    const rx1 = Math.min(srcW, Math.ceil((prevBbox.maxX + padX) * srcW));
-    const ry1 = Math.min(srcH, Math.ceil((prevBbox.maxY + padY) * srcH));
+    const rx0 = Math.max(0, (prevBbox.minX - padX) * srcW);
+    const ry0 = Math.max(0, (prevBbox.minY - padY) * srcH);
+    const rx1 = Math.min(srcW, (prevBbox.maxX + padX) * srcW);
+    const ry1 = Math.min(srcH, (prevBbox.maxY + padY) * srcH);
     const rw = rx1 - rx0;
     const rh = ry1 - ry0;
-    // Skip ROI if it already covers nearly the whole frame or is too tiny
     if (rw < 80 || rh < 80 || (rw >= srcW * 0.90 && rh >= srcH * 0.90)) return null;
 
-    if (!this._roiCanvas) this._roiCanvas = document.createElement('canvas');
-    this._roiCanvas.width = rw;
-    this._roiCanvas.height = rh;
-    const rCtx = this._roiCanvas.getContext('2d');
+    const rc = this._ensureCanvas('_roiCanvas', Math.ceil(rw), Math.ceil(rh));
+    const rCtx = rc?.getContext?.('2d', { willReadFrequently: true, alpha: false });
     if (!rCtx) return null;
-    rCtx.drawImage(canvas, rx0, ry0, rw, rh, 0, 0, rw, rh);
 
-    const res = this.landmarker.detect(this._roiCanvas);
+    if (typeof rCtx.setTransform === 'function' && typeof rCtx.resetTransform === 'function' && rCtx.canvas) {
+      // Aspect-preserving square affine crop with black padding + exact analytical inverse
+      const targetSize = Math.min(512, Math.max(256, Math.ceil(Math.max(rw, rh))));
+      rc.width = targetSize;
+      rc.height = targetSize;
+      const inv = warpCanvasForPose(rCtx, canvas, { x: rx0, y: ry0, w: rw, h: rh }, 0);
+      const res = this.landmarker.detect(rc);
+      if (!res?.landmarks?.length) return null;
+      return res.landmarks.map((pose) =>
+        pose.map((lm) => {
+          const mapped = inv(lm);
+          return {
+            ...lm,
+            x: mapped.x / srcW,
+            y: mapped.y / srcH,
+          };
+        })
+      );
+    }
+
+    // Minimal canvas fallback (preserves exact source dimension clipping)
+    const ix0 = Math.floor(rx0);
+    const iy0 = Math.floor(ry0);
+    const iw = Math.min(srcW - ix0, Math.ceil(rw));
+    const ih = Math.min(srcH - iy0, Math.ceil(rh));
+    rc.width = iw;
+    rc.height = ih;
+    rCtx.drawImage(canvas, ix0, iy0, iw, ih, 0, 0, iw, ih);
+    const res = this.landmarker.detect(rc);
     if (!res?.landmarks?.length) return null;
-    // Map normalized ROI coordinates back into full normalized frame [0, 1]
     return res.landmarks.map((pose) =>
       pose.map((lm) => ({
         ...lm,
-        x: (rx0 + lm.x * rw) / srcW,
-        y: (ry0 + lm.y * rh) / srcH,
+        x: (ix0 + lm.x * iw) / srcW,
+        y: (iy0 + lm.y * ih) / srcH,
       }))
     );
+  }
+
+  async ensureRescueLandmarker() {
+    if (this._rescueLandmarker) return this._rescueLandmarker;
+    if (!this._cachedVision || !this._cachedModelBytes) return null;
+    try {
+      this._rescueLandmarker = await this._createLandmarkerInstance(
+        this._cachedVision,
+        this._cachedModelBytes,
+        this.delegate || 'CPU',
+        'IMAGE'
+      );
+      return this._rescueLandmarker;
+    } catch (err) {
+      this.diagnostics.lastError = err?.message || String(err);
+      return null;
+    }
+  }
+
+  _canAttemptRotationRescue() {
+    if (this._rescueCooldown > 0) {
+      this._rescueCooldown--;
+      return false;
+    }
+    return true;
+  }
+
+  _runRotationRescue(canvas, width, height, exerciseId, selCtx, lmHandle) {
+    if (!lmHandle || typeof lmHandle.detect !== 'function') return null;
+    const srcW = canvas.width || width;
+    const srcH = canvas.height || height;
+    const supine = ['bench', 'leg_press', 'hack_squat'].includes(exerciseId);
+    const baseAngles = supine ? [-90, 90] : [-25, 25];
+    const angles = this._lastSuccessRescueDeg !== null && baseAngles.includes(this._lastSuccessRescueDeg)
+      ? [this._lastSuccessRescueDeg, ...baseAngles.filter((a) => a !== this._lastSuccessRescueDeg)]
+      : baseAngles;
+    const side = Math.min(512, Math.max(256, Math.max(srcW, srcH)));
+    const wc = this._ensureCanvas('_warpCanvas', side, side);
+    const wCtx = wc?.getContext?.('2d', { willReadFrequently: true, alpha: false });
+    if (!wCtx) return null;
+
+    for (const deg of angles) {
+      this.diagnostics.rotationRescueAttempts++;
+      const inv = warpCanvasForPose(wCtx, canvas, { x: 0, y: 0, w: srcW, h: srcH }, deg);
+      const res = lmHandle.detect(wc);
+      const poses = res?.landmarks || [];
+      if (poses.length === 0) continue;
+      const mappedPoses = poses.map((pose) =>
+        pose.map((lm) => {
+          const mp = inv(lm);
+          return { ...lm, x: mp.x / srcW, y: mp.y / srcH };
+        })
+      );
+      const picked = selectBestPoseCandidate(mappedPoses, width, height, selCtx);
+      if (picked) {
+        this.diagnostics.rotationRescueHits++;
+        this._consecutiveRescueMisses = 0;
+        this._rescueCooldown = 0;
+        this._lastSuccessRescueDeg = deg;
+        return { chosen: picked, rotationRescueDeg: deg, rawPoseCount: poses.length };
+      }
+    }
+    this._consecutiveRescueMisses++;
+    if (this._consecutiveRescueMisses >= 2) {
+      this._rescueCooldown = 14;
+    }
+    return null;
+  }
+
+  _computeFlowFallback(currThumb, currTimeSec, idConflict) {
+    if (idConflict || !currThumb || !this._prevThumb || !this._prevValidPose?.joints) return null;
+    const dt = Number.isFinite(currTimeSec) && Number.isFinite(this._prevValidTime)
+      ? currTimeSec - this._prevValidTime
+      : Infinity;
+    if (!(dt > 0 && dt <= 0.18)) return null;
+
+    const flowJoints = {};
+    let count = 0;
+    for (const jKey of ['shoulder', 'elbow', 'wrist', 'hip', 'knee', 'ankle']) {
+      const prevPt = this._prevValidPose.joints[jKey];
+      if (!prevPt || !isLandmarkReliable(prevPt)) continue;
+      const est = trackJointOpticalFlow(this._prevThumb, currThumb, prevPt);
+      if (est) {
+        flowJoints[jKey] = est;
+        count++;
+      }
+    }
+    if (count > 0) this.diagnostics.flowEstimatedJoints += count;
+    return count > 0 ? flowJoints : null;
+  }
+
+  _finalizePoseResult(chosen, width, height, sideMode, context, rawPoseCount, rotationRescueDeg, thumb, currTimeSec) {
+    const metrics = extractJointMetrics(chosen.landmarks, width, height, sideMode, {
+      barOcclusionZone: context.barOcclusionZone || null,
+      preferUpper: Boolean(context.preferUpper),
+      bodyRegion: context.bodyRegion || (context.preferUpper ? 'upper' : 'lower'),
+      prevSide: context.prevSide || this._lastSide,
+    });
+
+    const flowJoints = {};
+    const dt = Number.isFinite(currTimeSec) && Number.isFinite(this._prevValidTime)
+      ? currTimeSec - this._prevValidTime
+      : Infinity;
+    if (metrics.valid && thumb && this._prevThumb && this._prevValidPose?.joints && dt > 0 && dt <= 0.18) {
+      for (const jKey of ['shoulder', 'elbow', 'wrist', 'hip', 'knee', 'ankle']) {
+        if (metrics.joints?.[jKey]) continue;
+        const prevPt = this._prevValidPose.joints[jKey];
+        if (!prevPt || !isLandmarkReliable(prevPt)) continue;
+        const est = trackJointOpticalFlow(this._prevThumb, thumb, prevPt);
+        if (est) {
+          flowJoints[jKey] = est;
+          if (metrics.jointStatus) metrics.jointStatus[jKey] = 'flow_estimated';
+          this.diagnostics.flowEstimatedJoints++;
+        }
+      }
+    }
+
+    if (metrics.valid && metrics.bbox) {
+      this._lastLifterBbox = metrics.bbox;
+      if (metrics.side) this._lastSide = metrics.side;
+      this._prevValidPose = { joints: metrics.joints, side: metrics.side };
+      this._prevValidTime = Number.isFinite(currTimeSec) ? currTimeSec : this._prevValidTime;
+      this.diagnostics.validFrames++;
+    } else {
+      this.diagnostics.droppedByJointThresholdFrames++;
+    }
+
+    return {
+      ...metrics,
+      athleteId: metrics.valid ? 'A1' : null,
+      rotationRescueDeg,
+      flowJoints: Object.keys(flowJoints).length > 0 ? flowJoints : null,
+      lifterBbox: chosen.bbox,
+      rejectedCandidates: chosen.rejectedCount || 0,
+      rawPoseCount,
+      dropReason: metrics.valid ? null : 'joint_threshold',
+    };
+  }
+
+  _filterByIdentity(poses, chosen, width, height, context, thumb) {
+    if (!this._identity) {
+      if (context.manualLifterSeed || context.manualLifterRoi || poses.length > 1) {
+        this._identity = new AthleteIdentityTracker(
+          width,
+          height,
+          context.manualLifterSeed || null,
+          context.manualLifterRoi || null
+        );
+      }
+    }
+    if (!this._identity || !Array.isArray(poses) || poses.length === 0) {
+      return { chosen, idConflict: false };
+    }
+    const items = [];
+    for (const lms of poses) {
+      const bb = computeNormBbox(lms, CAND_VIS_THRESH, CAND_PRES_THRESH);
+      if (!bb) continue;
+      items.push({
+        x: bb.minX * width,
+        y: bb.minY * height,
+        w: Math.max(1, bb.w * width),
+        h: Math.max(1, bb.h * height),
+        score: Math.min(1, bb.count / 12),
+        _lms: lms,
+        _bb: bb,
+      });
+    }
+    if (items.length === 0) return { chosen, idConflict: false };
+    const picked = this._identity.choose(items, thumb);
+    if (picked?.ambiguous) {
+      return { chosen: null, idConflict: true };
+    }
+    if (!picked) {
+      // Only enforce hard rejection when user explicitly seeded/locked ROI or multiple people exist
+      if (this._identity.seed || this._identity.manualRoi || poses.length > 1) {
+        return { chosen: null, idConflict: true };
+      }
+      return { chosen, idConflict: false };
+    }
+    this._identity.accept(picked);
+    return {
+      chosen: { landmarks: picked.b._lms, bbox: picked.b._bb, score: picked.score, rejectedCount: Math.max(0, poses.length - 1) },
+      idConflict: false,
+    };
   }
 
   detect(canvas, width, height, sideMode = 'auto', context = {}) {
@@ -1179,30 +1589,37 @@ export class PoseAIEngine {
       return { valid: false, poseStatus: 'model_unavailable', side: null, confidence: 0, joints: null, jointStatus: null, angles: null, landmarks: null, rawPoseCount: 0, dropReason: 'model_unavailable' };
     }
     this.diagnostics.rawFramesAttempted++;
+    const currTimeSec = Number.isFinite(context.timestampMs) ? context.timestampMs / 1000 : null;
+    const allowRescue = context.enableRotationRescue !== undefined ? Boolean(context.enableRotationRescue) : this.enableRotationRescue;
+    const thumb = makePoseThumbnail(canvas, 384, this._thumbCanvas, width);
+
     try {
       const prevBbox = context.prevBbox || this._lastLifterBbox;
       const selCtx = { ...context, prevBbox };
       let chosen = null;
       let rawPoseCount = 0;
+      let posesFound = [];
+      let rotationRescueDeg = 0;
+      let idConflict = false;
 
       if (this._runningMode === 'VIDEO' && typeof this.landmarker.detectForVideo === 'function') {
         const rawTs = Number.isFinite(context.timestampMs) ? Math.round(context.timestampMs) : (this._lastVideoTsMs + 33);
         const tsMs = Math.max(this._lastVideoTsMs + 1, rawTs);
         const result = this.landmarker.detectForVideo(canvas, tsMs);
         this._lastVideoTsMs = tsMs;
-        const poses = result?.landmarks || [];
-        rawPoseCount = poses.length;
+        posesFound = result?.landmarks || [];
+        rawPoseCount = posesFound.length;
         if (rawPoseCount > 0) {
           this.diagnostics.rawModelDetectedFrames++;
-          chosen = selectBestPoseCandidate(poses, width, height, selCtx);
+          chosen = selectBestPoseCandidate(posesFound, width, height, selCtx);
         } else {
           this.diagnostics.rawModelZeroFrames++;
         }
       } else {
-        // IMAGE mode: Adaptive Lifter ROI crop with 2-miss escape hatch
         if (prevBbox) {
           const roiPoses = this._runOnRoi(canvas, width, height, prevBbox);
           if (roiPoses && roiPoses.length > 0) {
+            posesFound = roiPoses;
             rawPoseCount = roiPoses.length;
             chosen = selectBestPoseCandidate(roiPoses, width, height, selCtx);
           }
@@ -1216,61 +1633,76 @@ export class PoseAIEngine {
             this._roiConsecutiveMisses = 0;
           }
         }
-
-        // Full-frame multi-pose detection fallback
         if (!chosen) {
           const result = this.landmarker.detect(canvas);
           const poses = result?.landmarks || [];
+          if (poses.length > 0) posesFound = poses;
           rawPoseCount = Math.max(rawPoseCount, poses.length);
           if (poses.length > 0) {
             chosen = selectBestPoseCandidate(poses, width, height, selCtx);
           }
         }
-
         if (rawPoseCount > 0) this.diagnostics.rawModelDetectedFrames++;
         else this.diagnostics.rawModelZeroFrames++;
       }
 
+      if (chosen && posesFound.length > 0) {
+        const idRes = this._filterByIdentity(posesFound, chosen, width, height, context, thumb);
+        chosen = idRes.chosen;
+        idConflict = idRes.idConflict;
+      }
+
+      // Reset rescue cooldown whenever primary upright detection succeeds
+      if (chosen && !idConflict) {
+        this._consecutiveRescueMisses = 0;
+        this._rescueCooldown = 0;
+      }
+
+      // Sync rotation rescue in IMAGE mode (or when rescue handle is already cached in VIDEO mode)
+      const rescueEligible = !chosen && !idConflict && allowRescue && this._canAttemptRotationRescue();
+      if (rescueEligible) {
+        const lmHandle = this._runningMode === 'IMAGE' ? this.landmarker : this._rescueLandmarker;
+        if (lmHandle) {
+          const rescued = this._runRotationRescue(canvas, width, height, context.exerciseId, selCtx, lmHandle);
+          if (rescued) {
+            chosen = rescued.chosen;
+            rotationRescueDeg = rescued.rotationRescueDeg;
+            rawPoseCount = Math.max(rawPoseCount, rescued.rawPoseCount);
+          }
+        }
+      }
+
       if (!chosen) {
-        const dropReason = rawPoseCount > 0 ? 'candidate_filter' : 'model_zero_poses';
-        if (dropReason === 'candidate_filter') this.diagnostics.droppedByCandidateFilterFrames++;
+        const dropReason = idConflict ? 'id_conflict' : (rawPoseCount > 0 ? 'candidate_filter' : 'model_zero_poses');
+        if (idConflict) this.diagnostics.droppedByIdConflictFrames++;
+        else if (dropReason === 'candidate_filter') this.diagnostics.droppedByCandidateFilterFrames++;
+        const flowJoints = this._computeFlowFallback(thumb, currTimeSec, idConflict);
+        this._prevThumb = thumb;
         return {
           valid: false,
           poseStatus: 'not_detected',
+          athleteId: null,
           side: null,
           confidence: 0,
           joints: null,
           jointStatus: null,
+          flowJoints,
           angles: null,
           landmarks: null,
+          rotationRescueDeg: 0,
           rawPoseCount,
           dropReason,
+          needsRotationRescue: rescueEligible && this._runningMode === 'VIDEO' && !this._rescueLandmarker,
         };
       }
 
-      const metrics = extractJointMetrics(chosen.landmarks, width, height, sideMode, {
-        barOcclusionZone: context.barOcclusionZone || null,
-        preferUpper: Boolean(context.preferUpper),
-        bodyRegion: context.bodyRegion || (context.preferUpper ? 'upper' : 'lower'),
-        prevSide: context.prevSide || this._lastSide,
-      });
-      if (metrics.valid && metrics.bbox) {
-        this._lastLifterBbox = metrics.bbox;
-        if (metrics.side) this._lastSide = metrics.side;
-        this.diagnostics.validFrames++;
-      } else {
-        this.diagnostics.droppedByJointThresholdFrames++;
-      }
-      return {
-        ...metrics,
-        lifterBbox: chosen.bbox,
-        rejectedCandidates: chosen.rejectedCount || 0,
-        rawPoseCount,
-        dropReason: metrics.valid ? null : 'joint_threshold',
-      };
+      const out = this._finalizePoseResult(chosen, width, height, sideMode, context, rawPoseCount, rotationRescueDeg, thumb, currTimeSec);
+      this._prevThumb = thumb;
+      return out;
     } catch (err) {
       this.diagnostics.lastError = err?.message || String(err);
       this.diagnostics.rawModelZeroFrames++;
+      this._prevThumb = thumb;
       return {
         valid: false,
         poseStatus: 'not_detected',
@@ -1286,9 +1718,46 @@ export class PoseAIEngine {
     }
   }
 
+  /**
+   * Async wrapper for VIDEO mode callers: performs synchronous detect() and lazily
+   * spawns an IMAGE-mode rescue handle ONLY on a miss so VIDEO graph timestamps remain clean.
+   */
+  async detectWithRescue(canvas, width, height, sideMode = 'auto', context = {}) {
+    const first = this.detect(canvas, width, height, sideMode, context);
+    if (first?.valid || !first?.needsRotationRescue) return first;
+    const lmHandle = await this.ensureRescueLandmarker();
+    if (!lmHandle) return first;
+
+    const currTimeSec = Number.isFinite(context.timestampMs) ? context.timestampMs / 1000 : null;
+    const selCtx = { ...context, prevBbox: context.prevBbox || this._lastLifterBbox };
+    const rescued = this._runRotationRescue(canvas, width, height, context.exerciseId, selCtx, lmHandle);
+    if (!rescued) return first;
+
+    if (first.dropReason === 'candidate_filter' && this.diagnostics.droppedByCandidateFilterFrames > 0) {
+      this.diagnostics.droppedByCandidateFilterFrames--;
+    }
+    const thumb = this._prevThumb || makePoseThumbnail(canvas, 384, this._thumbCanvas, width);
+    return this._finalizePoseResult(
+      rescued.chosen,
+      width,
+      height,
+      sideMode,
+      context,
+      Math.max(first.rawPoseCount || 0, rescued.rawPoseCount || 0),
+      rescued.rotationRescueDeg,
+      thumb,
+      currTimeSec
+    );
+  }
+
   dispose() {
     try {
       this.landmarker?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      this._rescueLandmarker?.close();
     } catch {
       // ignore
     }
@@ -1297,14 +1766,117 @@ export class PoseAIEngine {
       this._wasmBlobUrl = null;
     }
     this.landmarker = null;
+    this._rescueLandmarker = null;
     this._cachedVision = null;
     this._cachedModelBytes = null;
     this._lastVideoTsMs = -1;
     this._needsVideoReset = false;
+    this._identity = null;
+    this._prevThumb = null;
+    this._prevValidPose = null;
+    this._prevValidTime = null;
+    this._consecutiveRescueMisses = 0;
+    this._rescueCooldown = 0;
+    this._lastSuccessRescueDeg = null;
     this.available = false;
     this._lastLifterBbox = null;
     this._roiCanvas = null;
+    this._warpCanvas = null;
+    this._thumbCanvas = null;
     this.statusCode = 'idle';
     this.statusLabelKo = '관절 AI 대기';
   }
+}
+
+/**
+ * Non-destructive export adapter emitting BARPATH Pose Lab v1 compatible schema (`barpath.pose/1`).
+ * Does NOT alter BARPATH AI internal storage or analysis objects.
+ */
+export function toPoseLabSchema(analysis) {
+  const width = analysis?.width || 640;
+  const height = analysis?.height || 480;
+  const framesSrc = Array.isArray(analysis?.frames) ? analysis.frames : [];
+  const lmMap = {
+    LS: LM.L_SHOULDER, RS: LM.R_SHOULDER,
+    LE: LM.L_ELBOW, RE: LM.R_ELBOW,
+    LW: LM.L_WRIST, RW: LM.R_WRIST,
+    LH: LM.L_HIP, RH: LM.R_HIP,
+    LK: LM.L_KNEE, RK: LM.R_KNEE,
+    LA: LM.L_ANKLE, RA: LM.R_ANKLE,
+    LF: LM.L_FOOT, RF: LM.R_FOOT,
+  };
+  const sideKeyMap = {
+    shoulder: ['LS', 'RS'],
+    elbow: ['LE', 'RE'],
+    wrist: ['LW', 'RW'],
+    hip: ['LH', 'RH'],
+    knee: ['LK', 'RK'],
+    ankle: ['LA', 'RA'],
+    foot: ['LF', 'RF'],
+  };
+
+  const frames = framesSrc.map((f, idx) => {
+    const p = f?.pose;
+    const t = Number.isFinite(f?.time) ? f.time : idx / 24;
+    const joints = {};
+    let directCount = 0;
+    let flowCount = 0;
+
+    for (const [code, lmId] of Object.entries(lmMap)) {
+      const lm = p?.landmarks?.[lmId];
+      const baseName = Object.entries(sideKeyMap).find(([, pair]) => pair.includes(code))?.[0];
+      const isActiveSide = baseName && ((code.startsWith('L') && p?.side === 'left') || (code.startsWith('R') && p?.side === 'right'));
+      const jSt = isActiveSide ? p?.jointStatus?.[baseName] : null;
+      const flowPt = isActiveSide ? p?.flowJoints?.[baseName] : null;
+
+      if (jSt === 'manual_hidden') {
+        joints[code] = { t, x: null, y: null, u: null, v: null, confidence: null, visibility: null, occlusion: 'manual-hidden', direct: false, estimated: false, interpolated: false, manual: true, source: 'hidden', reason: 'user', reliable: false };
+      } else if (isActiveSide && p?.joints?.[baseName]?.manual) {
+        const mp = p.joints[baseName];
+        joints[code] = { t, x: Math.round(mp.x * 1000) / 1000, y: Math.round(mp.y * 1000) / 1000, u: mp.x / width, v: mp.y / height, confidence: 1, visibility: 1, occlusion: 'visible', direct: false, estimated: false, interpolated: false, manual: true, source: 'manual', reason: 'user', reliable: true };
+      } else if (lm && isLandmarkReliable(lm) && !p?.interpolated) {
+        directCount++;
+        joints[code] = { t, x: Math.round(lm.x * 1000) / 1000, y: Math.round(lm.y * 1000) / 1000, u: lm.x / width, v: lm.y / height, confidence: Math.round(Math.min(lm.visibility ?? 1, lm.presence ?? 1) * 1000) / 1000, visibility: lm.visibility ?? null, occlusion: 'unknown', direct: true, estimated: false, interpolated: false, manual: false, source: 'model', reason: null, reliable: true };
+      } else if (flowPt) {
+        flowCount++;
+        joints[code] = { t, x: Math.round(flowPt.x * 1000) / 1000, y: Math.round(flowPt.y * 1000) / 1000, u: flowPt.x / width, v: flowPt.y / height, confidence: Math.round((flowPt.confidence ?? 0) * 1000) / 1000, visibility: null, occlusion: 'suspected', direct: false, estimated: true, interpolated: false, manual: false, source: 'flow', reason: 'occlusion_bridge', reliable: false };
+      } else {
+        joints[code] = { t, x: null, y: null, u: null, v: null, confidence: null, visibility: lm?.visibility ?? null, occlusion: jSt === 'occluded' ? 'suspected' : 'unknown', direct: false, estimated: false, interpolated: false, manual: false, source: 'missing', reason: jSt || 'no-pose', reliable: false };
+      }
+    }
+
+    return {
+      index: f?.frameIdx ?? idx,
+      t,
+      athleteId: p?.athleteId || (p?.valid ? 'A1' : null),
+      status: p?.valid ? (directCount >= 6 ? 'tracked' : 'partial') : (flowCount > 0 ? 'estimated' : 'lost'),
+      directCount,
+      flowCount,
+      rotationRescueDeg: p?.rotationRescueDeg || 0,
+      joints,
+      metrics: {
+        space: 'display-2D',
+        angles3D: null,
+        angles2D: p?.angles ? { ...p.angles } : {},
+        omegaDegSec: p?.omegaDegSec ? { ...p.omegaDegSec } : {},
+      },
+      warnings: Array.isArray(p?.warnings) ? [...p.warnings] : [],
+    };
+  });
+
+  return {
+    schema: 'barpath.pose/1',
+    appVersion: '7.1.0',
+    exercise: analysis?.exerciseId || 'custom',
+    model: 'mediapipe-pose-lite',
+    track: { width, height, rotation: 0 },
+    timeline: frames.map((f) => f.t),
+    frames,
+    diagnostics: {
+      pose: analysis?.poseDiagnostics || null,
+      tracker: analysis?.trackerDiagnostics || null,
+      cameraView: analysis?.poseSummary?.cameraView || null,
+    },
+    warnings: [],
+  };
 }

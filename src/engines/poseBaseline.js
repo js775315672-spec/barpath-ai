@@ -338,3 +338,51 @@ export function projectBaselineSkeletonToFrame(baselineCheckpoint, liveFrame, ex
   }
   return Object.keys(projected).length >= 2 ? projected : null;
 }
+
+/**
+ * Phase-aware same-ROM comparison adapted from BARPATH Pose Lab v1.
+ * Matches only frames with the same motion direction (angular velocity sign)
+ * and measured angle within tolDeg. Never matches across unmeasured gaps.
+ */
+export function matchRepPhaseROM(repAFrames = [], repBFrames = [], angleKey = 'knee', tolDeg = 3) {
+  const out = [];
+  const angleKeys = ['knee', 'hip', 'ankle', 'trunkLean', 'elbow', 'shoulder', 'forearmVerticalDeg'];
+  for (const f of repAFrames) {
+    const v = (f?.smoothedAngles ?? f?.pose?.angles)?.[angleKey];
+    const s = f?.pose?.omegaDegSec?.[angleKey];
+    if (!Number.isFinite(v) || !Number.isFinite(s) || Math.abs(s) < 1) continue;
+    let best = null;
+    let bestDiff = Infinity;
+    for (const g of repBFrames) {
+      const w = (g?.smoothedAngles ?? g?.pose?.angles)?.[angleKey];
+      const q = g?.pose?.omegaDegSec?.[angleKey];
+      if (!Number.isFinite(w) || !Number.isFinite(q) || Math.abs(q) < 1) continue;
+      if (q * s <= 0) continue;
+      const diff = Math.abs(w - v);
+      if (diff <= tolDeg && diff < bestDiff) {
+        bestDiff = diff;
+        best = g;
+      }
+    }
+    if (best) {
+      const delta = {};
+      for (const k of angleKeys) {
+        const aVal = (f?.smoothedAngles ?? f?.pose?.angles)?.[k];
+        const bVal = (best?.smoothedAngles ?? best?.pose?.angles)?.[k];
+        delta[k] = Number.isFinite(aVal) && Number.isFinite(bVal) ? Math.round((aVal - bVal) * 100) / 100 : null;
+      }
+      out.push({
+        timeA: f.time,
+        timeB: best.time,
+        frameIdxA: f.frameIdx,
+        frameIdxB: best.frameIdx,
+        angleKey,
+        angle: Math.round(v * 100) / 100,
+        errorDeg: Math.round(bestDiff * 100) / 100,
+        delta,
+      });
+    }
+  }
+  return out;
+}
+

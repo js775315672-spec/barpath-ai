@@ -5,7 +5,13 @@
 
 import { rotatePoint, scaleCalibrationForWidth } from './calibration.js';
 import { getExerciseProfile, evaluateExerciseSpecifics } from './exerciseProfiles.js';
-import { interpolateShortPoseGaps, smoothPoseAngles, summarizePoseMetrics, validatePoseTemporalAndBones } from './poseAI.js';
+import {
+  computePoseAngularVelocities,
+  interpolateShortPoseGaps,
+  smoothPoseAngles,
+  summarizePoseMetrics,
+  validatePoseTemporalAndBones,
+} from './poseAI.js';
 import { analyzeBarPath } from './barpath.js';
 import { computeKinematics, computeVBTMetrics, estimateRailAxisFromTrajectory, segmentReps } from './vbt.js';
 import { analyzeBiomechanics } from './biomechanics.js';
@@ -16,6 +22,28 @@ import { evaluateLearningEligibility } from './personalLearning.js';
 import { comparePoseToBaseline, extractRepPoseProfiles } from './poseBaseline.js';
 import { computePerformanceScores } from './performanceScore.js';
 
+const JOINT_TO_LM_IDS = {
+  shoulder: [11, 12],
+  elbow: [13, 14],
+  wrist: [15, 16],
+  hip: [23, 24],
+  knee: [25, 26],
+  ankle: [27, 28],
+  heel: [29, 30],
+  foot: [31, 32],
+};
+
+const JOINT_DEP_ANGLES = {
+  shoulder: ['shoulder', 'elbow', 'upperArmDeg', 'trunkLean', 'hip'],
+  elbow: ['elbow', 'shoulder', 'upperArmDeg', 'forearmVerticalDeg', 'wristAlign'],
+  wrist: ['elbow', 'forearmVerticalDeg', 'wristAlign'],
+  hip: ['hip', 'knee', 'trunkLean', 'shoulder'],
+  knee: ['knee', 'hip', 'ankle', 'shinInclination'],
+  ankle: ['ankle', 'knee', 'shinInclination'],
+  foot: ['ankle'],
+  heel: [],
+};
+
 function clonePose(pose) {
   if (!pose) return null;
   return {
@@ -25,8 +53,12 @@ function clonePose(pose) {
     joints: pose.joints
       ? Object.fromEntries(Object.entries(pose.joints).map(([k, v]) => [k, v ? { ...v } : null]))
       : null,
+    flowJoints: pose.flowJoints
+      ? Object.fromEntries(Object.entries(pose.flowJoints).map(([k, v]) => [k, v ? { ...v } : null]))
+      : null,
     jointStatus: pose.jointStatus ? { ...pose.jointStatus } : null,
     cameraView: pose.cameraView ? { ...pose.cameraView } : null,
+    warnings: Array.isArray(pose.warnings) ? [...pose.warnings] : undefined,
     landmarks: Array.isArray(pose.landmarks) ? pose.landmarks.map((l) => (l ? { ...l } : l)) : pose.landmarks,
   };
 }
@@ -84,34 +116,52 @@ export function runPostProcessing(rawFrames, options = {}) {
   // Deep-clone pose & angles so rawFrames stays 100% immutable across runs (D01 / T12)
   const frames = rawFrames.map((f, idx) => {
     const clonedPose = clonePose(f.pose);
-    // Apply per-frame manual joint coordinate overrides (recomputed without mutating rawFrames)
+    // Apply per-frame manual joint coordinate overrides or manual_hidden occlusions (recomputed without mutating rawFrames)
     const ov = manualPoseOverrides?.[idx];
     if (ov && clonedPose) {
       if (!clonedPose.joints) clonedPose.joints = {};
       if (!clonedPose.jointStatus) clonedPose.jointStatus = {};
       if (!clonedPose.angles) clonedPose.angles = {};
+      let hadManualPoint = false;
       for (const [jKey, pt] of Object.entries(ov)) {
-        if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+        if (pt && pt.hidden === true) {
+          clonedPose.joints[jKey] = null;
+          clonedPose.jointStatus[jKey] = 'manual_hidden';
+          if (clonedPose.flowJoints) delete clonedPose.flowJoints[jKey];
+          const lmPair = JOINT_TO_LM_IDS[jKey];
+          if (lmPair && Array.isArray(clonedPose.landmarks)) {
+            const lmIdx = clonedPose.side === 'right' ? lmPair[1] : lmPair[0];
+            if (clonedPose.landmarks[lmIdx]) {
+              clonedPose.landmarks[lmIdx].occluded = true;
+            }
+          }
+          for (const ak of (JOINT_DEP_ANGLES[jKey] || [])) {
+            clonedPose.angles[ak] = null;
+          }
+        } else if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
           clonedPose.joints[jKey] = { x: pt.x, y: pt.y, visibility: 1, presence: 1, manual: true };
           clonedPose.jointStatus[jKey] = 'observed';
+          hadManualPoint = true;
         }
       }
       const j = clonedPose.joints;
-      if (j.shoulder && j.elbow && j.wrist) {
+      if (clonedPose.jointStatus.elbow !== 'manual_hidden' && clonedPose.jointStatus.shoulder !== 'manual_hidden' && clonedPose.jointStatus.wrist !== 'manual_hidden' && j.shoulder && j.elbow && j.wrist) {
         clonedPose.angles.elbow = recalcOverrideAngle(j.shoulder, j.elbow, j.wrist);
       }
-      if (j.elbow && j.shoulder && j.hip) {
+      if (clonedPose.jointStatus.shoulder !== 'manual_hidden' && clonedPose.jointStatus.elbow !== 'manual_hidden' && clonedPose.jointStatus.hip !== 'manual_hidden' && j.elbow && j.shoulder && j.hip) {
         clonedPose.angles.shoulder = recalcOverrideAngle(j.elbow, j.shoulder, j.hip);
       }
-      if (j.hip && j.knee && j.ankle) {
+      if (clonedPose.jointStatus.knee !== 'manual_hidden' && clonedPose.jointStatus.hip !== 'manual_hidden' && clonedPose.jointStatus.ankle !== 'manual_hidden' && j.hip && j.knee && j.ankle) {
         clonedPose.angles.knee = recalcOverrideAngle(j.hip, j.knee, j.ankle);
       }
-      if (j.shoulder && j.hip && j.knee) {
+      if (clonedPose.jointStatus.hip !== 'manual_hidden' && clonedPose.jointStatus.shoulder !== 'manual_hidden' && clonedPose.jointStatus.knee !== 'manual_hidden' && j.shoulder && j.hip && j.knee) {
         clonedPose.angles.hip = recalcOverrideAngle(j.shoulder, j.hip, j.knee);
       }
       clonedPose.rawAngles = { ...clonedPose.angles };
-      clonedPose.valid = true;
-      clonedPose.poseStatus = 'valid';
+      if (hadManualPoint) {
+        clonedPose.valid = true;
+        clonedPose.poseStatus = 'valid';
+      }
     }
     const base = { ...f, frameIdx: idx, pose: clonedPose };
     if (!f.tracked || !Number.isFinite(f.rawX) || !Number.isFinite(f.rawY)) {
@@ -140,7 +190,7 @@ export function runPostProcessing(rawFrames, options = {}) {
     }
   }
 
-  // Bone-length & single-frame jump sanity check on cloned frames
+  // Bone-length, teleport jump & bilateral L/R swap sanity check on cloned frames
   const poseSanity = validatePoseTemporalAndBones(frames, width, height);
   // Interpolate ONLY short skipped/missing gaps bracketed by valid poses on the same side
   const poseInterp = interpolateShortPoseGaps(frames, width, height);
@@ -154,9 +204,13 @@ export function runPostProcessing(rawFrames, options = {}) {
       frames[i].pose.angles = smoothedArr[i];
     }
   }
+  // PTS-gated angular velocities (deg/s) for phase-aware ROM comparison
+  computePoseAngularVelocities(frames);
+
   const poseSummary = summarizePoseMetrics(frames);
   poseSummary.rejectedBoneSpikes = poseSanity.rejectedBoneSpikes;
   poseSummary.rejectedJumps = poseSanity.rejectedJumps;
+  poseSummary.rejectedSideSwaps = poseSanity.rejectedSideSwaps || 0;
   poseSummary.interpolatedPoseFrames = poseInterp.interpolatedFrames;
 
   const lostSummary = summarizeLostSegments(frames);

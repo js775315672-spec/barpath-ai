@@ -511,7 +511,11 @@ export function renderAnalysisTab(container, state, callbacks) {
             원시 검출 ${analysis.poseDiagnostics.rawModelDetectedFrames ?? 0}/${analysis.poseDiagnostics.rawFramesAttempted ?? 0} ·
             후보필터 제외 ${analysis.poseDiagnostics.droppedByCandidateFilterFrames ?? 0} ·
             임계값 제외 ${analysis.poseDiagnostics.droppedByJointThresholdFrames ?? 0} ·
-            최종 유효 ${analysis.poseDiagnostics.validFrames ?? 0}
+            최종 유효 ${analysis.poseDiagnostics.validFrames ?? 0} ·
+            회전복구 ${analysis.poseDiagnostics.rotationRescueHits ?? 0}회 ·
+            ID충돌제외 ${analysis.poseDiagnostics.droppedByIdConflictFrames ?? 0}회 ·
+            좌우교차제외 ${analysis.poseSummary?.rejectedSideSwaps ?? 0}회 ·
+            광류추정 ${analysis.poseDiagnostics.flowEstimatedJoints ?? 0}점(측정제외)
           </div>
         ` : ''}
         <div class="insight-list">

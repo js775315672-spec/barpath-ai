@@ -269,6 +269,36 @@ export function renderOverlayFrame(ctx, sourceCanvas, width, height, frameIdx, s
           targetCtx.stroke();
         }
       }
+      // Highlight manual joint overrides with crisp white ring
+      if (frame.pose.joints) {
+        for (const pt of Object.values(frame.pose.joints)) {
+          if (!pt?.manual || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+          targetCtx.beginPath();
+          targetCtx.arc(mapX(pt.x), mapY(pt.y), 5.0 * uiScale, 0, Math.PI * 2);
+          targetCtx.fillStyle = '#ffffff';
+          targetCtx.fill();
+          targetCtx.strokeStyle = '#0f172a';
+          targetCtx.lineWidth = 1.4 * uiScale;
+          targetCtx.stroke();
+        }
+      }
+      targetCtx.restore();
+    }
+
+    // 4a. Distinct sparse optical flow visual estimates (purple dashed ring, NEVER connected as measured bones)
+    if (overlays.skeleton && frame?.pose?.flowJoints) {
+      targetCtx.save();
+      targetCtx.strokeStyle = '#c084fc';
+      targetCtx.fillStyle = 'rgba(192, 132, 252, 0.35)';
+      targetCtx.lineWidth = 1.6 * uiScale;
+      targetCtx.setLineDash([2.5 * uiScale, 2.5 * uiScale]);
+      for (const fp of Object.values(frame.pose.flowJoints)) {
+        if (!fp || !Number.isFinite(fp.x) || !Number.isFinite(fp.y)) continue;
+        targetCtx.beginPath();
+        targetCtx.arc(mapX(fp.x), mapY(fp.y), 4.2 * uiScale, 0, Math.PI * 2);
+        targetCtx.fill();
+        targetCtx.stroke();
+      }
       targetCtx.restore();
     }
 

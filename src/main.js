@@ -2,7 +2,7 @@ import './styles/main.css';
 import { EXERCISE_LIST, getExerciseProfile } from './engines/exerciseProfiles.js';
 import { calibrateByPlateDiameter, calibrateByPlateEllipse, calibrateByTwoPoints, scaleCalibrationForWidth } from './engines/calibration.js';
 import { detectPlateCandidates, estimatePlateRadiusAtPoint, extractGrayscale } from './engines/tracker.js';
-import { PoseAIEngine, computeManualAngle } from './engines/poseAI.js';
+import { PoseAIEngine, computeManualAngle, toPoseLabSchema } from './engines/poseAI.js';
 import {
   analyzeVideoFrames,
   checkRemoteVideoCORS,
@@ -50,7 +50,7 @@ import { renderAITab } from './ui/aiTab.js';
 import { renderMiniSparklineSVG } from './ui/charts.js';
 import { calculatePlateLoading } from './engines/plateCalculator.js';
 
-const APP_VERSION = '7.0.0';
+const APP_VERSION = '7.1.0';
 const poseEngine = new PoseAIEngine();
 
 const state = {
@@ -59,6 +59,7 @@ const state = {
   exerciseId: 'deadlift',
   machineId: '',
   poseRunningMode: 'VIDEO',
+  enableRotationRescue: true,
   manualLifterRoi: null,
   lifterRoiStart: null,
   lastPoseDiagnostics: null,
@@ -120,6 +121,7 @@ const state = {
     plateStepKg: 2.5,
   },
   manualPoseOverrides: {},
+  manualPoseHistory: [],
   manualPoseJoint: 'elbow',
   backupPreview: null,
   editingSessionId: null,
@@ -331,7 +333,7 @@ function buildAppShell() {
         <div class="brand">
           <span class="brand-dot" aria-hidden="true"></span>
           <span class="brand-name">BARPATH AI</span>
-          <span class="brand-sub">v7.0 · VBT CORE</span>
+          <span class="brand-sub">v7.1 · POSE+</span>
         </div>
         <div class="topbar-controls">
           <select id="selExercise" class="top-select" aria-label="운동 종목 선택">
@@ -551,6 +553,12 @@ function buildAppShell() {
                     <option value="VIDEO" selected>관절 AI: VIDEO (연속)</option>
                     <option value="IMAGE">관절 AI: IMAGE (독립)</option>
                   </select>
+                  <button id="btnHideJoint" class="btn btn-sm" type="button" title="현재 프레임 선택 관절을 가림(manual-hidden) 처리">선택 관절 가림</button>
+                  <button id="btnUndoPoseEdit" class="btn btn-sm" type="button" title="직전 관절 수정/가림 취소">수정 되돌리기</button>
+                  <label class="inline-field" style="gap:4px;">
+                    <input id="chkRotationRescue" type="checkbox" checked />
+                    회전 복구
+                  </label>
                   <label class="inline-field">
                     기준(mm)
                     <input id="inpRefMm" type="number" value="450" min="10" step="10" style="width:68px;" />
@@ -626,6 +634,7 @@ function buildAppShell() {
                   <button id="btnExpFrameCSV" class="btn btn-sm" type="button">프레임 CSV</button>
                   <button id="btnExpRepCSV" class="btn btn-sm" type="button">반복 CSV</button>
                   <button id="btnExpJSON" class="btn btn-sm" type="button">세션 JSON</button>
+                  <button id="btnExpPoseLabJSON" class="btn btn-sm" type="button" title="barpath.pose/1 호환 JSON 내보내기">Pose Lab JSON</button>
                 </div>
                 <div class="export-progress-wrap" id="exportInlineProgress">
                   <div class="export-progress-head">
@@ -1186,6 +1195,7 @@ function invalidateAnalysisResults(reason = '') {
   state.analysisId = null;
   state.manualBoundaries = null;
   state.manualPoseOverrides = {};
+  state.manualPoseHistory = [];
   state.lastAnalysisMeta = null;
   const progWrap = document.getElementById('progressWrap');
   const progFill = document.getElementById('progressFill');
@@ -1557,7 +1567,7 @@ async function runAnalysis() {
     : 'none';
   const effPoseEnabled = isPreview ? false : Boolean(state.poseAIEnabled);
   const roiKey = state.manualLifterRoi ? `${Math.round(state.manualLifterRoi.minX * 100)}_${Math.round(state.manualLifterRoi.minY * 100)}` : 'auto';
-  const cacheKey = `${state.videoId}|${state.rotationDeg}|${state.trimStart}|${state.trimEnd ?? 'end'}|${mode}|${tpKey}|p:${effPoseEnabled ? 1 : 0}|pm:${state.poseRunningMode}|lr:${roiKey}|s:${state.stabilizationEnabled ? 1 : 0}`;
+  const cacheKey = `${state.videoId}|${state.rotationDeg}|${state.trimStart}|${state.trimEnd ?? 'end'}|${mode}|${tpKey}|p:${effPoseEnabled ? 1 : 0}|pm:${state.poseRunningMode}|rr:${state.enableRotationRescue ? 1 : 0}|lr:${roiKey}|s:${state.stabilizationEnabled ? 1 : 0}`;
   const cached = state.trackingCache.get(cacheKey);
   if (cached && Array.isArray(cached.frames) && cached.frames.length > 0 && !cached.initFailed) {
     state.trackingCacheHits++;
@@ -1638,6 +1648,8 @@ async function runAnalysis() {
       enablePoseAI: effPoseEnabled,
       poseEngine,
       poseRunningMode: state.poseRunningMode,
+      exerciseId: state.exerciseId,
+      enableRotationRescue: state.enableRotationRescue,
       manualLifterRoi: state.manualLifterRoi,
       sideMode: state.sideMode,
       preferUpper: exCfg.bodyRegion === 'upper',
@@ -1803,6 +1815,7 @@ async function runAnalysis() {
   state.analysisHeight = res.height;
   state.manualBoundaries = null;
   state.manualPoseOverrides = {};
+  state.manualPoseHistory = [];
   state.lastAnalysisMeta = {
     mode,
     fps: runFps,
@@ -2145,6 +2158,8 @@ function bindCanvasPointerEvents() {
       const jKey = state.manualPoseJoint || 'elbow';
       if (!state.manualPoseOverrides) state.manualPoseOverrides = {};
       if (!state.manualPoseOverrides[fi]) state.manualPoseOverrides[fi] = {};
+      if (!state.manualPoseHistory) state.manualPoseHistory = [];
+      state.manualPoseHistory.push({ fi, jKey, prev: state.manualPoseOverrides[fi][jKey] ? { ...state.manualPoseOverrides[fi][jKey] } : undefined });
       state.manualPoseOverrides[fi][jKey] = { x: p.x, y: p.y };
       recomputeAnalysis();
       showToast(`#${fi} 프레임 [${jKey}] 관절 좌표 수동 보정 완료`);
@@ -2471,6 +2486,55 @@ function bindUIEvents() {
   document.getElementById('selPoseRunMode')?.addEventListener('change', (e) => {
     state.poseRunningMode = e.target.value === 'IMAGE' ? 'IMAGE' : 'VIDEO';
     showToast(`관절 AI 실행 모드: ${state.poseRunningMode} (${state.poseRunningMode === 'VIDEO' ? '연속 추적' : '독립 프레임'})`);
+  });
+  const applyHideJointAtFrame = (fi, jKey) => {
+    if (!state.rawFrames || !state.rawFrames[fi]) return false;
+    if (!state.manualPoseOverrides) state.manualPoseOverrides = {};
+    if (!state.manualPoseOverrides[fi]) state.manualPoseOverrides[fi] = {};
+    if (!state.manualPoseHistory) state.manualPoseHistory = [];
+    state.manualPoseHistory.push({ fi, jKey, prev: state.manualPoseOverrides[fi][jKey] ? { ...state.manualPoseOverrides[fi][jKey] } : undefined });
+    state.manualPoseOverrides[fi][jKey] = { hidden: true };
+    recomputeAnalysis();
+    drawCurrentFrame();
+    return true;
+  };
+  const applyUndoPoseEdit = () => {
+    if (!state.manualPoseHistory?.length) return null;
+    const entry = state.manualPoseHistory.pop();
+    if (!state.manualPoseOverrides?.[entry.fi]) return entry.fi;
+    if (entry.prev === undefined) {
+      delete state.manualPoseOverrides[entry.fi][entry.jKey];
+      if (Object.keys(state.manualPoseOverrides[entry.fi]).length === 0) {
+        delete state.manualPoseOverrides[entry.fi];
+      }
+    } else {
+      state.manualPoseOverrides[entry.fi][entry.jKey] = entry.prev;
+    }
+    recomputeAnalysis();
+    drawCurrentFrame();
+    return entry.fi;
+  };
+  document.getElementById('btnHideJoint')?.addEventListener('click', () => {
+    if (!state.rawFrames?.length) {
+      showToast('먼저 영상을 분석한 뒤 관절 가림 처리를 사용하세요.');
+      return;
+    }
+    const fi = Math.max(0, Math.min(state.rawFrames.length - 1, state.currentFrameIdx));
+    const jKey = state.manualPoseJoint || 'elbow';
+    applyHideJointAtFrame(fi, jKey);
+    showToast(`#${fi} 프레임 [${jKey}] 수동 가림(manual-hidden) 처리됨`);
+  });
+  document.getElementById('btnUndoPoseEdit')?.addEventListener('click', () => {
+    const fi = applyUndoPoseEdit();
+    if (fi === null) {
+      showToast('되돌릴 관절 수정 내역이 없습니다.');
+      return;
+    }
+    showToast(`#${fi} 프레임 직전 관절 수정을 되돌렸습니다.`);
+  });
+  document.getElementById('chkRotationRescue')?.addEventListener('change', (e) => {
+    state.enableRotationRescue = Boolean(e.target.checked);
+    showToast(`관절 회전 복구: ${state.enableRotationRescue ? 'ON (±90°/±25°)' : 'OFF'}`);
   });
   document.getElementById('inpLoadKg').addEventListener('input', (e) => {
     const v = Number(e.target.value);
@@ -3242,6 +3306,19 @@ function bindUIEvents() {
       if (sel) sel.value = state.poseRunningMode;
       return state.poseRunningMode;
     },
+    setRotationRescue: (enabled) => {
+      state.enableRotationRescue = Boolean(enabled);
+      const chk = document.getElementById('chkRotationRescue');
+      if (chk) chk.checked = state.enableRotationRescue;
+      return state.enableRotationRescue;
+    },
+    setManualLifterRoi: (roi) => {
+      state.manualLifterRoi = roi || null;
+      return state.manualLifterRoi;
+    },
+    hideJointAtFrame: (frameIdx, jointKey) => applyHideJointAtFrame(frameIdx, jointKey),
+    undoPoseEdit: () => applyUndoPoseEdit(),
+    exportPoseLabSchema: () => (state.analysis ? toPoseLabSchema(state.analysis) : null),
     retrackFrame: async (frameIdx, x, y) => {
       if (!state.rawFrames?.length) return null;
       const updated = await retrackFromCorrectedFrame(activeVideo, state.rawFrames, frameIdx, { x, y }, {
@@ -3333,6 +3410,18 @@ function bindUIEvents() {
     if (!needAnalysis()) return;
     exportSessionJSON(state.analysis, state.memberCode);
     showToast('세션 분석 JSON을 저장했습니다.');
+  });
+  document.getElementById('btnExpPoseLabJSON')?.addEventListener('click', () => {
+    if (!needAnalysis()) return;
+    const payload = toPoseLabSchema(state.analysis);
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `barpath_pose_lab_${state.exerciseId}_${Date.now()}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast('Pose Lab v1 호환(barpath.pose/1) JSON을 저장했습니다.');
   });
   document.getElementById('btnSaveProject').addEventListener('click', () => {
     exportProjectJSON(state);
