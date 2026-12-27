@@ -93,6 +93,7 @@ export function runPostProcessing(rawFrames, options = {}) {
     subjective = null,
     poseDiagnostics = null,
     trackerDiagnostics = null,
+    refIdx = null,
   } = options;
 
   const exerciseConfig = getExerciseProfile(exerciseId);
@@ -180,8 +181,11 @@ export function runPostProcessing(rawFrames, options = {}) {
     };
   });
 
-  // Post-tracking anti-teleport filter: demote physically impossible jumps before rail/VBT/barpath math
-  const teleportFilter = filterBarbellTeleportOutliers(frames, width, height);
+  // Post-tracking anti-teleport filter: demote physically impossible jumps & off-corridor hijacks before rail/VBT/barpath math
+  const teleportFilter = filterBarbellTeleportOutliers(frames, width, height, {
+    refIdx,
+    maxHorizontalFromAnchorPx: width * (exerciseConfig.requiresRailAxis ? 0.50 : 0.28),
+  });
 
   // Auto-detect linear rail axis via PCA when machine lift lacks manual railAxis
   let railAxisAutoDetected = false;
@@ -193,8 +197,8 @@ export function runPostProcessing(rawFrames, options = {}) {
     }
   }
 
-  // Bone-length, teleport jump & bilateral L/R swap sanity check on cloned frames
-  const poseSanity = validatePoseTemporalAndBones(frames, width, height);
+  // Bone-length, anatomical distraction guards, teleport jump & bilateral L/R swap sanity check on cloned frames
+  const poseSanity = validatePoseTemporalAndBones(frames, width, height, { bodyRegion: exerciseConfig.bodyRegion });
   // Interpolate ONLY short skipped/missing gaps bracketed by valid poses on the same side
   const poseInterp = interpolateShortPoseGaps(frames, width, height);
   const frameTimes = frames.map((f, idx) => (Number.isFinite(f.time) ? f.time : idx / 24));

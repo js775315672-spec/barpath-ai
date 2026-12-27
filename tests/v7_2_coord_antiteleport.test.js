@@ -299,4 +299,196 @@ describe('BARPATH AI v7.2 — Coordinate Standardization & Anti-Teleport Integri
     const bp = analyzeBarPath(rawFrames.slice(0, 20), [], null);
     expect(bp.overall.errorRatePct).toBeNull();
   });
+
+  it('demotes real deadlift JSON stationary rack hijack (590,640) and rejects phantom upward elbow & hip-height foot', () => {
+    // Replicates the exact pattern from barpath_project_deadlift_1798351046803.json (refIdx=321)
+    const rawFrames = Array.from({ length: 322 }, (_, i) => {
+      const t = i / 24;
+      if (i <= 198) {
+        // Hijacked stationary right-side bench/rack post around (590, 640)
+        const base = {
+          frameIdx: i,
+          time: t,
+          tracked: true,
+          rawX: 590.0 + (i % 3) * 0.2,
+          rawY: 640.4 + (i % 2) * 0.3,
+          x: 590.0 + (i % 3) * 0.2,
+          y: 640.4 + (i % 2) * 0.3,
+          confidence: 0.88,
+          anchorScore: 0.72,
+          status: 'tracked',
+        };
+        if (i === 0) {
+          const lms = Array.from({ length: 33 }, () => ({ x: 250, y: 600, z: 0, visibility: 0.1, presence: 0.1 }));
+          lms[LM.R_SHOULDER] = { x: 305.5, y: 590.5, z: 0, visibility: 0.99, presence: 1, occluded: false, rejected: false };
+          lms[LM.R_ELBOW] = { x: 309.2, y: 543.9, z: 0, visibility: 0.59, presence: 1, occluded: false, rejected: false };
+          lms[LM.R_WRIST] = { x: 318.4, y: 521.5, z: 0, visibility: 0.71, presence: 1, occluded: false, rejected: false };
+          lms[LM.R_HIP] = { x: 194.9, y: 575.0, z: 0, visibility: 0.99, presence: 1, occluded: false, rejected: false };
+          lms[32] = { x: 180.5, y: 579.4, z: 0, visibility: 0.49, presence: 1, occluded: false, rejected: false };
+          base.pose = {
+            valid: true,
+            poseStatus: 'valid',
+            side: 'right',
+            confidence: 0.80,
+            landmarks: lms,
+            joints: {
+              shoulder: { ...lms[LM.R_SHOULDER] },
+              elbow: { ...lms[LM.R_ELBOW] },
+              wrist: { ...lms[LM.R_WRIST] },
+              hip: { ...lms[LM.R_HIP] },
+              knee: null,
+              ankle: null,
+              heel: null,
+              foot: { ...lms[32] },
+            },
+            jointStatus: { shoulder: 'observed', elbow: 'observed', wrist: 'observed', hip: 'observed', foot: 'observed' },
+            angles: { trunkLean: 82.0, elbow: 162.3, shoulder: 86.6, upperArmDeg: 4.6, forearmVerticalDeg: 22.3, ankle: 95 },
+          };
+        }
+        return base;
+      }
+      if (i >= 259 && i <= 261) {
+        return {
+          frameIdx: i,
+          time: t,
+          tracked: true,
+          rawX: 591.0,
+          rawY: 641.2,
+          x: 591.0,
+          y: 641.2,
+          confidence: 0.78,
+          anchorScore: 0.70,
+          status: 'tracked',
+        };
+      }
+      if (i >= 299 && i <= 321) {
+        const y = 803.0 + ((i - 299) / 22) * (914.4 - 803.0);
+        return {
+          frameIdx: i,
+          time: t,
+          tracked: true,
+          rawX: 382.5 - (i === 321 ? 1.7 : 0),
+          rawY: y,
+          x: 382.5 - (i === 321 ? 1.7 : 0),
+          y,
+          confidence: i === 321 ? 1.0 : 0.85,
+          anchorScore: i === 321 ? 1.0 : 0.82,
+          status: 'tracked',
+          trackerMethodUsed: i === 321 ? 'anchor_init' : 'zncc_full',
+        };
+      }
+      return { frameIdx: i, time: t, tracked: false, rawX: null, rawY: null, x: null, y: null, confidence: 0, status: 'lost' };
+    });
+
+    const out = runPostProcessing(rawFrames, {
+      exerciseId: 'deadlift',
+      width: 640,
+      height: 1138,
+      refIdx: 321,
+      stabilizationEnabled: false,
+    });
+
+    // ALL stationary rack frames (0..198 and 259..261) must be demoted as teleport_rejected
+    for (let i = 0; i <= 198; i++) {
+      expect(out.frames[i].tracked).toBe(false);
+      expect(out.frames[i].failureStage).toBe('teleport_rejected');
+    }
+    for (let i = 259; i <= 261; i++) {
+      expect(out.frames[i].tracked).toBe(false);
+      expect(out.frames[i].failureStage).toBe('teleport_rejected');
+    }
+    // Real plate frames (299..321) preserved
+    const kept = out.frames.filter((f) => f.tracked);
+    expect(kept.length).toBe(23);
+    for (const f of kept) {
+      expect(f.rawX).toBeGreaterThanOrEqual(370);
+      expect(f.rawX).toBeLessThanOrEqual(395);
+    }
+    // Coverage 23/322 = 7.1% < 30% -> errorRatePct suppressed to null
+    expect(out.barpath.overall.errorRatePct).toBeNull();
+    // Phantom upward elbow (above hinged shoulder) & hip-height foot rejected
+    const p0 = out.frames[0].pose;
+    expect(p0.joints.elbow).toBeNull();
+    expect(p0.joints.wrist).toBeNull();
+    expect(p0.joints.foot).toBeNull();
+    expect(p0.angles.elbow).toBeNull();
+    expect(p0.angles.shoulder).toBeNull();
+    expect(p0.landmarks[LM.R_ELBOW].rejected).toBe(true);
+    expect(p0.landmarks[LM.R_WRIST].rejected).toBe(true);
+    expect(p0.landmarks[32].rejected).toBe(true);
+  });
+
+  it('confirms backward 2-frame reacquire (decreasing frameIdx) and never overrides passing ZNCC with hybrid ellipse', () => {
+    const w = 640;
+    const h = 480;
+    const baseFrame = new Float32Array(w * h).fill(30);
+    drawPlatePattern(baseFrame, w, h, 300, 320, 210);
+
+    const tracker = new ZNCCTracker({ patchRadius: 18, searchRadius: 42, confidenceThreshold: 0.56, hybridMode: true });
+    expect(tracker.init(baseFrame, w, h, 300, 320)).toBe(true);
+
+    // Passing ZNCC on decreasing frameIdx=29 must stay zncc_full / lk_fast (never hybrid_ellipse)
+    const passRes = tracker.trackFrame(baseFrame, w, h, 29);
+    expect(passRes.tracked).toBe(true);
+    expect(['lk_fast', 'zncc_full', 'zncc_roi']).toContain(passRes.trackerMethodUsed);
+
+    // Lose track at frameIdx=28, then reappear 62px away (> max(searchRadius*1.1, 45)=46.2) at frameIdx=27 & 26
+    const blank = new Float32Array(w * h).fill(30);
+    const lostRes = tracker.trackFrame(blank, w, h, 28);
+    expect(lostRes.tracked).toBe(false);
+
+    const shifted = new Float32Array(w * h).fill(30);
+    drawPlatePattern(shifted, w, h, 300, 258, 210);
+    const r27 = tracker.trackFrame(shifted, w, h, 27);
+    expect(r27.tracked).toBe(false);
+    expect(r27.failureStage).toBe('reacquire_unconfirmed');
+
+    const r26 = tracker.trackFrame(shifted, w, h, 26);
+    expect(r26.tracked).toBe(true);
+    expect(r26.status).toBe('reacquired');
+    expect(Math.abs(r26.x - 300)).toBeLessThanOrEqual(4);
+    expect(Math.abs(r26.y - 258)).toBeLessThanOrEqual(4);
+  });
+
+  it('blocks gradual sideways drift beyond horizontalCorridorRatio even when not lost', () => {
+    const w = 640;
+    const h = 480;
+    const frame0 = new Float32Array(w * h).fill(28);
+    // Low-contrast-outer template so anchorScore stays below 0.86 once blurred slightly
+    drawPlatePattern(frame0, w, h, 200, 300, 205);
+
+    const tracker = new ZNCCTracker({
+      patchRadius: 18,
+      searchRadius: 42,
+      confidenceThreshold: 0.56,
+      horizontalCorridorRatio: 0.26, // 166.4px max horizontal drift from x=200
+      hybridMode: false,
+    });
+    expect(tracker.init(frame0, w, h, 200, 300)).toBe(true);
+
+    // Step plate sideways with slight noise/gain shift (keeps anchor < 0.86) past x=367 (> 26% W)
+    let hitCorridorGate = false;
+    let maxTrackedX = 200;
+    for (let step = 1; step <= 8; step++) {
+      const tx = 200 + step * 28; // reaches 424 (+224px > 166.4px)
+      const f = new Float32Array(w * h).fill(28);
+      drawPlatePattern(f, w, h, tx, 300, 120);
+      // Gentle lighting gradient across hub keeps anchorScore in ~0.72-0.83 (tracks until corridor gate trips!)
+      for (let dy = -18; dy <= 18; dy++) {
+        for (let dx = -18; dx <= 18; dx++) {
+          const x = tx + dx;
+          const y = 300 + dy;
+          f[y * w + x] = Math.min(255, Math.max(0, f[y * w + x] + dx * 2.2));
+        }
+      }
+      const res = tracker.trackFrame(f, w, h, step);
+      if (res.tracked) maxTrackedX = Math.max(maxTrackedX, res.x);
+      if (!res.tracked && res.failureStage === 'spatial_gate') {
+        hitCorridorGate = true;
+        break;
+      }
+    }
+    expect(hitCorridorGate).toBe(true);
+    expect(maxTrackedX).toBeLessThanOrEqual(200 + 640 * 0.26 + 2);
+  });
 });

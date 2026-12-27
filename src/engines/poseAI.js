@@ -500,7 +500,7 @@ export function extractJointMetrics(landmarks, width = 1, height = 1, sideMode =
 
   const bbox = computeNormBbox(landmarks);
   const cameraView = estimateCameraViewAngle(landmarks, width, height);
-  return {
+  const poseOut = {
     valid: isValid,
     poseStatus: isValid ? 'valid' : 'not_detected',
     side,
@@ -522,13 +522,129 @@ export function extractJointMetrics(landmarks, width = 1, height = 1, sideMode =
     },
     angles,
   };
+  applyAnatomicalLimbGuards(poseOut, { bodyRegion });
+  return poseOut;
+}
+
+/**
+ * Rejects anatomically impossible distraction joints (e.g. hip-height foot/heel/ankle or
+ * upward-snapped elbow/wrist on a hinged deadlift torso pointing to a background person).
+ */
+export function applyAnatomicalLimbGuards(pose, options = {}) {
+  if (!pose || !pose.joints) return 0;
+  const joints = pose.joints;
+  const status = pose.jointStatus || (pose.jointStatus = {});
+  const angles = pose.angles || (pose.angles = {});
+  const lms = Array.isArray(pose.landmarks) && pose.landmarks.length >= 33 ? pose.landmarks : null;
+  const bodyRegion = options.bodyRegion || 'lower';
+  const isRight = pose.side === 'right';
+  let rejected = 0;
+
+  const sh = joints.shoulder;
+  const hip = joints.hip;
+  const shOk = sh && Number.isFinite(sh.x) && Number.isFinite(sh.y);
+  const hipOk = hip && Number.isFinite(hip.x) && Number.isFinite(hip.y);
+  const torsoLen = (shOk && hipOk) ? Math.hypot(sh.x - hip.x, sh.y - hip.y) : 0;
+
+  const rejectLm = (lmIdx) => {
+    if (lms && lms[lmIdx] && !lms[lmIdx].manual) {
+      lms[lmIdx].rejected = true;
+    }
+  };
+
+  // 1. Hip-height foot/heel/ankle guard (blocks low-confidence background/glute hallucinations)
+  if (shOk && hipOk) {
+    const minLowerY = hip.y + Math.max(20, torsoLen * 0.25);
+    const lowerMap = [
+      { key: 'foot', lms: isRight ? [LM.R_FOOT] : [LM.L_FOOT], depAngles: ['ankle'] },
+      { key: 'heel', lms: isRight ? [LM.R_HEEL] : [LM.L_HEEL], depAngles: [] },
+      { key: 'ankle', lms: isRight ? [LM.R_ANKLE] : [LM.L_ANKLE], depAngles: ['ankle', 'knee', 'shinInclination'] },
+    ];
+    for (const item of lowerMap) {
+      const pt = joints[item.key];
+      if (!pt || pt.manual || !Number.isFinite(pt.y)) continue;
+      if (pt.y < minLowerY && (pt.visibility ?? 1) < 0.72) {
+        pt.rejected = true;
+        joints[item.key] = null;
+        status[item.key] = 'unreliable';
+        item.lms.forEach(rejectLm);
+        for (const ak of item.depAngles) {
+          angles[ak] = null;
+          if (pose.rawAngles) pose.rawAngles[ak] = null;
+        }
+        rejected++;
+      }
+    }
+    // Also reject any raw lower landmark sitting at hip height with low visibility so skeleton renderer skips it
+    if (lms) {
+      for (const lid of [LM.L_ANKLE, LM.R_ANKLE, LM.L_HEEL, LM.R_HEEL, LM.L_FOOT, LM.R_FOOT]) {
+        const lp = lms[lid];
+        if (!lp || lp.manual || lp.rejected || !Number.isFinite(lp.y)) continue;
+        if (lp.y < minLowerY && (lp.visibility ?? 1) < 0.72) {
+          lp.rejected = true;
+        }
+      }
+    }
+    if (!joints.ankle && !joints.heel && !joints.foot) {
+      joints.midFoot = null;
+    }
+  }
+
+  // 2. Hinged lower-body lift upward-arm distraction guard (e.g. deadlift setup arm snapping to person behind lifter)
+  const trunkLean = angles.trunkLean ?? (shOk && hipOk ? angleFromVerticalDeg(sh, hip) : null);
+  if (bodyRegion === 'lower' && shOk && Number.isFinite(trunkLean) && trunkLean > 45) {
+    const el = joints.elbow;
+    const wr = joints.wrist;
+    const elSideIdx = isRight ? LM.R_ELBOW : LM.L_ELBOW;
+    const wrSideIdx = isRight ? LM.R_WRIST : LM.L_WRIST;
+    if (el && !el.manual && Number.isFinite(el.y) && el.y < sh.y - 12 && (el.visibility ?? 1) < 0.75) {
+      el.rejected = true;
+      joints.elbow = null;
+      status.elbow = 'unreliable';
+      rejectLm(elSideIdx);
+      if (wr && !wr.manual && Number.isFinite(wr.y) && wr.y < sh.y - 12) {
+        wr.rejected = true;
+        joints.wrist = null;
+        status.wrist = 'unreliable';
+        rejectLm(wrSideIdx);
+      }
+      for (const ak of ['elbow', 'shoulder', 'upperArmDeg', 'forearmVerticalDeg', 'wristAlign']) {
+        angles[ak] = null;
+        if (pose.rawAngles) pose.rawAngles[ak] = null;
+      }
+      rejected++;
+    }
+    // Also clean matching raw elbow/wrist landmark if pointing above shoulder with low visibility
+    if (lms) {
+      const shL = lms[LM.L_SHOULDER];
+      const shR = lms[LM.R_SHOULDER];
+      const checkArmLm = (shLm, elId, wrId) => {
+        if (!shLm || !Number.isFinite(shLm.y)) return;
+        const elLm = lms[elId];
+        if (elLm && !elLm.manual && !elLm.rejected && elLm.y < shLm.y - 12 && (elLm.visibility ?? 1) < 0.75) {
+          elLm.rejected = true;
+          const wrLm = lms[wrId];
+          if (wrLm && !wrLm.manual && wrLm.y < shLm.y - 12) wrLm.rejected = true;
+        }
+      };
+      checkArmLm(shL, LM.L_ELBOW, LM.L_WRIST);
+      checkArmLm(shR, LM.R_ELBOW, LM.R_WRIST);
+    }
+  }
+
+  return rejected;
 }
 
 /**
  * Validates bone-length stability and detects single-frame teleport jumps across valid pose frames.
  * Operates on cloned frames passed from pipeline.js so rawFrames stays immutable.
  */
-export function validatePoseTemporalAndBones(frames, width = 640, height = 480) {
+export function validatePoseTemporalAndBones(frames, width = 640, height = 480, options = {}) {
+  for (const f of frames) {
+    if (f?.pose?.valid) {
+      applyAnatomicalLimbGuards(f.pose, options);
+    }
+  }
   const diag = Math.hypot(width || 640, height || 480);
   const segDefs = [
     { key: 'upperArm', a: 'shoulder', b: 'elbow', angleKeys: ['elbow', 'shoulder', 'upperArmDeg'] },
@@ -1873,7 +1989,7 @@ export function toPoseLabSchema(analysis) {
 
   return {
     schema: 'barpath.pose/1',
-    appVersion: '7.2.0',
+    appVersion: '7.2.1',
     exercise: analysis?.exerciseId || 'custom',
     model: 'mediapipe-pose-lite',
     track: { width, height, rotation: 0 },

@@ -50,7 +50,7 @@ import { renderAITab } from './ui/aiTab.js';
 import { renderMiniSparklineSVG } from './ui/charts.js';
 import { calculatePlateLoading } from './engines/plateCalculator.js';
 
-const APP_VERSION = '7.2.0';
+const APP_VERSION = '7.2.1';
 const poseEngine = new PoseAIEngine();
 
 const state = {
@@ -107,6 +107,7 @@ const state = {
   toolsOpen: false,
   lastAnalyzeError: null,
   lastAnalysisMeta: null,
+  lastRefIdx: null,
   hudPosition: 'tl', // 'tl' | 'tr' | 'bl' | 'br'
   hudOpacity: 0.68,
   offlineStatus: { appReady: false, aiReady: false, aiCachedCount: 0, aiTotalCount: 0, labelKo: '확인 중' },
@@ -333,7 +334,7 @@ function buildAppShell() {
         <div class="brand">
           <span class="brand-dot" aria-hidden="true"></span>
           <span class="brand-name">BARPATH AI</span>
-          <span class="brand-sub">v7.2 · COORD+</span>
+          <span class="brand-sub">v7.2.1 · TRACK-FIX</span>
         </div>
         <div class="topbar-controls">
           <select id="selExercise" class="top-select" aria-label="운동 종목 선택">
@@ -1236,6 +1237,7 @@ function recomputeAnalysis() {
     subjective: state.subjective,
     poseDiagnostics: state.lastPoseDiagnostics,
     trackerDiagnostics: state.lastTrackerDiagnostics,
+    refIdx: state.lastRefIdx,
   });
   if (state.lastAnalysisMeta && state.analysis) {
     state.analysis.analysisMode = state.lastAnalysisMeta.mode;
@@ -1324,6 +1326,7 @@ async function applyLoadedVideo(candidateVideo, nextUrl, fileOrBlob, name, meta 
   state.plateCandidates = [];
   state.calPoints = [];
   state.targetPoint = null;
+  state.lastRefIdx = null;
   state.railAxis = null;
   state.railPoints = [];
   state.calibration = null;
@@ -1654,6 +1657,7 @@ async function runAnalysis() {
       sideMode: state.sideMode,
       preferUpper: exCfg.bodyRegion === 'upper',
       bodyRegion: exCfg.bodyRegion,
+      requiresRailAxis: Boolean(exCfg.requiresRailAxis),
       plateRadiusPx,
       sourceType: state.videoSourceType,
       sourceFile: state.videoFile,
@@ -1663,6 +1667,7 @@ async function runAnalysis() {
         if (!p1.frames || p1.frames.length === 0 || p1.initFailed) return;
         // Phase 1 progressive render: immediately display BarPath, Reps, ROM, Velocity & Next-Set Recommendation!
         state.rawFrames = p1.frames;
+        state.lastRefIdx = Number.isFinite(p1.refIdx) ? p1.refIdx : state.lastRefIdx;
         state.analysisWidth = p1.width;
         state.analysisHeight = p1.height;
         state.timingQuality = p1.timingQuality || 'exact';
@@ -1807,6 +1812,7 @@ async function runAnalysis() {
   }
 
   state.rawFrames = res.frames;
+  state.lastRefIdx = Number.isFinite(res.refIdx) ? res.refIdx : null;
   state.lastPoseDiagnostics = res.poseDiagnostics || null;
   state.lastTrackerDiagnostics = res.trackerDiagnostics || null;
   state.analysisId = `an_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1836,6 +1842,7 @@ async function runAnalysis() {
       width: res.width,
       height: res.height,
       fps: runFps,
+      refIdx: state.lastRefIdx,
       timingQuality: state.timingQuality,
       initFailed: false,
       benchTiming: res.benchTiming || null,
