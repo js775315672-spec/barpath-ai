@@ -170,8 +170,8 @@ export function renderAnalysisTab(container, state, callbacks) {
     <!-- Evidence-Based Performance Scores (MOVE / DIFF / PWR / STR) -->
     <div class="card" style="margin-bottom:12px;" id="perfScoresCard">
       <div class="card-header">
-        <h3 class="card-title">근거 기반 수행 지표 (MOVE · DIFF · PWR · STR)</h3>
-        <span class="badge badge-gray">산출식 공개</span>
+        <h3 class="card-title">참고용 수행 지수 (MOVE · DIFF · PWR · STR)</h3>
+        <span class="badge badge-gray">참고 지수 · 산출식 공개</span>
       </div>
       <div class="perf-score-grid">
         ${perfCards.map((c) => `
@@ -516,7 +516,7 @@ export function renderAnalysisTab(container, state, callbacks) {
               `}
             </div>
           </div>
-          ${poseInfo?.modelVersion ? `<div class="disclaimer-note">MediaPipe v${escapeHtml(poseInfo.modelVersion)} · 분할 무결성(SHA-256) ${poseInfo.integrityOk ? '통과' : '미확인'} · ${escapeHtml(poseInfo.error || '인물 고정 ROI + 바벨 추적 독립 실행')}</div>` : ''}
+          ${poseInfo?.modelVersion ? `<div class="disclaimer-note">MediaPipe v${escapeHtml(poseInfo.modelVersion)} (${escapeHtml(poseInfo.modelNameKo || 'Pose Landmarker Lite (오프라인 내장)')}) · 분할 무결성(SHA-256) ${poseInfo.integrityOk ? '통과' : '미확인'} · ${escapeHtml(poseInfo.error || '인물 고정 ROI + 바벨 추적 독립 실행')}</div>` : ''}
         </div>
       </div>
     </div>

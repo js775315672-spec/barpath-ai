@@ -42,6 +42,7 @@ function recalcOverrideAngle(a, b, c) {
 export function runPostProcessing(rawFrames, options = {}) {
   const {
     exerciseId = 'deadlift',
+    machineId = null,
     calibration = null,
     loadKg = null,
     tiltDeg = 0,
@@ -209,6 +210,7 @@ export function runPostProcessing(rawFrames, options = {}) {
 
   const partialAnalysis = {
     exerciseId,
+    machineId: typeof machineId === 'string' && machineId.trim() ? machineId.trim() : null,
     exerciseConfig,
     loadKg,
     calibration: effectiveCalibration,

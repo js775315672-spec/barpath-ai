@@ -807,6 +807,8 @@ export class PoseAIEngine {
       delegate: this.delegate,
       simdMode: this.simdMode,
       modelVersion: this.modelVersion,
+      modelTier: 'lite',
+      modelNameKo: 'Pose Landmarker Lite (오프라인 내장)',
       integrityOk: this.integrityOk,
       error: this.error,
     };
@@ -926,16 +928,18 @@ export class PoseAIEngine {
 
   _runOnRoi(canvas, width, height, prevBbox) {
     if (!prevBbox || typeof document === 'undefined') return null;
+    const srcW = canvas.width || width;
+    const srcH = canvas.height || height;
     const padX = Math.max(0.10, prevBbox.w * 0.35);
     const padY = Math.max(0.10, prevBbox.h * 0.30);
-    const rx0 = Math.max(0, Math.floor((prevBbox.minX - padX) * width));
-    const ry0 = Math.max(0, Math.floor((prevBbox.minY - padY) * height));
-    const rx1 = Math.min(width, Math.ceil((prevBbox.maxX + padX) * width));
-    const ry1 = Math.min(height, Math.ceil((prevBbox.maxY + padY) * height));
+    const rx0 = Math.max(0, Math.floor((prevBbox.minX - padX) * srcW));
+    const ry0 = Math.max(0, Math.floor((prevBbox.minY - padY) * srcH));
+    const rx1 = Math.min(srcW, Math.ceil((prevBbox.maxX + padX) * srcW));
+    const ry1 = Math.min(srcH, Math.ceil((prevBbox.maxY + padY) * srcH));
     const rw = rx1 - rx0;
     const rh = ry1 - ry0;
     // Skip ROI if it already covers nearly the whole frame or is too tiny
-    if (rw < 80 || rh < 80 || (rw >= width * 0.90 && rh >= height * 0.90)) return null;
+    if (rw < 80 || rh < 80 || (rw >= srcW * 0.90 && rh >= srcH * 0.90)) return null;
 
     if (!this._roiCanvas) this._roiCanvas = document.createElement('canvas');
     this._roiCanvas.width = rw;
@@ -946,12 +950,12 @@ export class PoseAIEngine {
 
     const res = this.landmarker.detect(this._roiCanvas);
     if (!res?.landmarks?.length) return null;
-    // Map normalized ROI coordinates back into full analysis frame [0, 1]
+    // Map normalized ROI coordinates back into full normalized frame [0, 1]
     return res.landmarks.map((pose) =>
       pose.map((lm) => ({
         ...lm,
-        x: (rx0 + lm.x * rw) / width,
-        y: (ry0 + lm.y * rh) / height,
+        x: (rx0 + lm.x * rw) / srcW,
+        y: (ry0 + lm.y * rh) / srcH,
       }))
     );
   }

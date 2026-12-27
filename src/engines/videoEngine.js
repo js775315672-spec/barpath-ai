@@ -649,11 +649,11 @@ export async function analyzeVideoFrames(video, options) {
     }
   };
 
-  const runPoseOnCanvas = (barHint) => {
+  const runPoseOnCanvas = (barHint, targetCanvas = canvas) => {
     const barPoint = barHint && Number.isFinite(barHint.x) && Number.isFinite(barHint.y)
       ? barHint
       : (Number.isFinite(tx) && Number.isFinite(ty) ? { x: tx, y: ty } : null);
-    const det = poseEngine.detect(canvas, width, height, sideMode, {
+    const det = poseEngine.detect(targetCanvas, width, height, sideMode, {
       barPoint,
       prevBbox: lastPoseBbox,
       preferUpper,
@@ -662,6 +662,56 @@ export async function analyzeVideoFrames(video, options) {
     });
     if (det?.valid && det.bbox) lastPoseBbox = det.bbox;
     return { ...det, poseStatus: det?.valid ? 'valid' : 'not_detected' };
+  };
+
+  // Single-pass shared decoder cache (P0-03): stores compact downscaled snapshots during Phase 1
+  // so Phase 2 Pose AI never re-decodes the MP4 or seeks <video> a second time.
+  const useSinglePassPoseCache = Boolean(progressive && enablePoseAI && poseEngine && typeof document !== 'undefined');
+  const poseW = Math.min(width, 256);
+  const poseH = Math.max(64, Math.round((height / Math.max(1, width)) * poseW));
+  const maxPoseCache = poseStride <= 2 ? 160 : 96;
+  const cacheStep = Math.max(poseStride, Math.ceil(total / maxPoseCache));
+  const poseFrameCache = useSinglePassPoseCache ? new Map() : null;
+  let poseTmpCanvas = null;
+  let poseTmpCtx = null;
+  let poseDecoderType = 'none';
+  if (useSinglePassPoseCache) {
+    poseTmpCanvas = document.createElement('canvas');
+    poseTmpCanvas.width = poseW;
+    poseTmpCanvas.height = poseH;
+    poseTmpCtx = poseTmpCanvas.getContext('2d');
+  }
+  const cachePoseFrameIfNeeded = async (i, sourceObj, effRotDeg) => {
+    if (!poseFrameCache || !poseTmpCtx) return;
+    if (!(i === 0 || i === total - 1 || i % cacheStep === 0)) return;
+    if (poseFrameCache.size >= maxPoseCache + 2) return;
+    try {
+      drawVideoFrameRotated(poseTmpCtx, sourceObj, poseW, poseH, effRotDeg);
+      if (typeof createImageBitmap === 'function') {
+        const bmp = await createImageBitmap(poseTmpCanvas);
+        poseFrameCache.set(i, { kind: 'bitmap', data: bmp });
+      } else {
+        const c = document.createElement('canvas');
+        c.width = poseW;
+        c.height = poseH;
+        const cCtx = c.getContext('2d');
+        if (cCtx) {
+          cCtx.drawImage(poseTmpCanvas, 0, 0);
+          poseFrameCache.set(i, { kind: 'canvas', data: c });
+        }
+      }
+    } catch {
+      // Skip snapshot cleanly if browser blocks bitmap capture
+    }
+  };
+  const disposePoseFrameCache = () => {
+    if (!poseFrameCache) return;
+    for (const entry of poseFrameCache.values()) {
+      if (entry?.kind === 'bitmap' && typeof entry.data?.close === 'function') {
+        try { entry.data.close(); } catch { /* ignore */ }
+      }
+    }
+    poseFrameCache.clear();
   };
 
   // In non-progressive mode, initialize Pose AI up front as before
@@ -811,6 +861,7 @@ export async function analyzeVideoFrames(video, options) {
 
           if (i < refIdx && wcGrayCache) {
             const pxRes = await readPixelsSafe(vf, true, null, effRot);
+            await cachePoseFrameIfNeeded(i, vf, effRot);
             let poseObj = makeEmptyPose(initPoseStatus);
             if (wantPoseNow) {
               const tp = nowMs();
@@ -835,6 +886,7 @@ export async function analyzeVideoFrames(video, options) {
           const useRoi = trackerInitOk && tracker.lostStreak === 0 && !wantPoseNow && !enableStabilization;
           const roiBox = useRoi ? tracker.getRecommendedROI(width, height) : null;
           const pxRes = await readPixelsSafe(vf, !useRoi, roiBox, effRot);
+          await cachePoseFrameIfNeeded(i, vf, effRot);
 
           let poseObj = makeEmptyPose(initPoseStatus);
           if (wantPoseNow) {
@@ -952,6 +1004,7 @@ export async function analyzeVideoFrames(video, options) {
           if (isDup) duplicateCount++;
           prevActualTime = actualTime;
           const pxRes = await readPixelsSafe(video, true, null);
+          await cachePoseFrameIfNeeded(i, video, rot.rotation);
           let poseObj = makeEmptyPose(initPoseStatus);
           if (doPoseInPhase1 && (i % poseStride === 0)) {
             const tp = nowMs();
@@ -969,6 +1022,7 @@ export async function analyzeVideoFrames(video, options) {
       let processed = refIdx;
       for (let i = refIdx; i < total; i++) {
         if (signal.cancelled) {
+          disposePoseFrameCache();
           return { cancelled: true, frames: frames.filter(Boolean), width, height, scale, fps: safeFps, poseReady, refIdx };
         }
         const reqT = timestamps[i];
@@ -984,6 +1038,7 @@ export async function analyzeVideoFrames(video, options) {
         const useRoi = trackerInitOk && tracker.lostStreak === 0 && !wantPoseNow && !enableStabilization;
         const roiBox = useRoi ? tracker.getRecommendedROI(width, height) : null;
         const pxRes = await readPixelsSafe(video, !useRoi, roiBox);
+        await cachePoseFrameIfNeeded(i, video, rot.rotation);
 
         let poseObj = makeEmptyPose(initPoseStatus);
         if (wantPoseNow) {
@@ -1107,79 +1162,139 @@ export async function analyzeVideoFrames(video, options) {
 
     if (poseReady && !signal.cancelled) {
       const tPose = nowMs();
-      // Adaptive keyframe selection: denser during movement / unstable frames, sparser when stationary
-      const poseIndices = [];
-      for (let i = 0; i < compactFrames.length; i++) {
-        const f = compactFrames[i];
-        const prev = i > 0 ? compactFrames[i - 1] : null;
-        const speedPx = f?.tracked && prev?.tracked && Number.isFinite(f.rawY) && Number.isFinite(prev.rawY)
-          ? Math.hypot(f.rawX - prev.rawX, f.rawY - prev.rawY)
-          : 0;
-        const isActive = speedPx > 1.5;
-        const isLowConf = f?.tracked && (f.confidence ?? 1) < 0.72;
-        const activeStride = Math.max(1, Math.floor(poseStride));
-        const idleStride = activeStride * 2;
-        const effStride = isLowConf ? Math.max(2, Math.floor(activeStride / 2)) : (isActive ? activeStride : idleStride);
-        if (i === 0 || i === compactFrames.length - 1 || i % effStride === 0) {
-          poseIndices.push(i);
-        }
-      }
-      const targetTimesPose = poseIndices.map((idx) => compactFrames[idx].time);
+      try {
+        if (poseFrameCache && poseFrameCache.size > 0 && poseTmpCtx) {
+          poseDecoderType = 'single_pass_cache';
+          const cachedIndices = Array.from(poseFrameCache.keys()).sort((a, b) => a - b);
+          // Optional adaptive thinning: skip stationary middle frames while preserving start/end/active frames
+          const selected = [];
+          for (let ci = 0; ci < cachedIndices.length; ci++) {
+            const fIdx = cachedIndices[ci];
+            const f = compactFrames[fIdx];
+            if (!f) continue;
+            const prev = fIdx > 0 ? compactFrames[fIdx - 1] : null;
+            const speedPx = f?.tracked && prev?.tracked && Number.isFinite(f.rawY) && Number.isFinite(prev.rawY)
+              ? Math.hypot(f.rawX - prev.rawX, f.rawY - prev.rawY)
+              : 0;
+            const isEdge = ci === 0 || ci === cachedIndices.length - 1;
+            const isLowConf = f?.tracked && (f.confidence ?? 1) < 0.72;
+            if (isEdge || speedPx > 1.2 || isLowConf || ci % 2 === 0) {
+              selected.push(fIdx);
+            }
+          }
+          for (let k = 0; k < selected.length; k++) {
+            if (signal.cancelled) break;
+            const fIdx = selected[k];
+            const f = compactFrames[fIdx];
+            const entry = poseFrameCache.get(fIdx);
+            if (!entry || !f) continue;
+            let srcCanvas = poseTmpCanvas;
+            if (entry.kind === 'bitmap') {
+              poseTmpCtx.clearRect(0, 0, poseW, poseH);
+              poseTmpCtx.drawImage(entry.data, 0, 0, poseW, poseH);
+            } else {
+              srcCanvas = entry.data;
+            }
+            const bh = f?.tracked && Number.isFinite(f.rawX) ? { x: f.rawX, y: f.rawY } : { x: tx, y: ty };
+            f.pose = runPoseOnCanvas(bh, srcCanvas);
+            if (entry.kind === 'bitmap' && typeof entry.data?.close === 'function') {
+              try { entry.data.close(); } catch { /* ignore */ }
+            }
+            poseFrameCache.delete(fIdx);
+            const pct = Math.min(99, 65 + Math.round(((k + 1) / selected.length) * 34));
+            if (k === 0 || k === selected.length - 1 || k % 3 === 0) {
+              onProgress({
+                phase: 'pose',
+                pct,
+                framePct: 100,
+                message: `관절 AI 단일패스 보강 ${k + 1}/${selected.length} (${pct}%)`,
+              });
+            }
+            if (k % 2 === 0) await new Promise((r) => setTimeout(r, 0));
+          }
+        } else {
+          // Adaptive keyframe selection fallback (when pose cache unavailable)
+          const poseIndices = [];
+          for (let i = 0; i < compactFrames.length; i++) {
+            const f = compactFrames[i];
+            const prev = i > 0 ? compactFrames[i - 1] : null;
+            const speedPx = f?.tracked && prev?.tracked && Number.isFinite(f.rawY) && Number.isFinite(prev.rawY)
+              ? Math.hypot(f.rawX - prev.rawX, f.rawY - prev.rawY)
+              : 0;
+            const isActive = speedPx > 1.5;
+            const isLowConf = f?.tracked && (f.confidence ?? 1) < 0.72;
+            const activeStride = Math.max(1, Math.floor(poseStride));
+            const idleStride = activeStride * 2;
+            const effStride = isLowConf ? Math.max(2, Math.floor(activeStride / 2)) : (isActive ? activeStride : idleStride);
+            if (i === 0 || i === compactFrames.length - 1 || i % effStride === 0) {
+              poseIndices.push(i);
+            }
+          }
+          const targetTimesPose = poseIndices.map((idx) => compactFrames[idx].time);
 
-      const processPoseFrame = async (k, sourceObj, overrideRotDeg = rot.rotation) => {
-        const fIdx = poseIndices[k];
-        const f = compactFrames[fIdx];
-        drawVideoFrameRotated(ctx, sourceObj, width, height, overrideRotDeg);
-        const bh = f?.tracked && Number.isFinite(f.rawX) ? { x: f.rawX, y: f.rawY } : { x: tx, y: ty };
-        f.pose = runPoseOnCanvas(bh);
-        const pct = Math.min(99, 65 + Math.round(((k + 1) / poseIndices.length) * 34));
-        if (k === 0 || k === poseIndices.length - 1 || k % 3 === 0) {
-          onProgress({
-            phase: 'pose',
-            pct,
-            framePct: 100,
-            message: `관절 AI 보강 ${k + 1}/${poseIndices.length} (${pct}%)`,
-          });
-        }
-      };
+          const processPoseFrame = async (k, sourceObj, overrideRotDeg = rot.rotation) => {
+            const fIdx = poseIndices[k];
+            const f = compactFrames[fIdx];
+            drawVideoFrameRotated(ctx, sourceObj, width, height, overrideRotDeg);
+            const bh = f?.tracked && Number.isFinite(f.rawX) ? { x: f.rawX, y: f.rawY } : { x: tx, y: ty };
+            f.pose = runPoseOnCanvas(bh);
+            const pct = Math.min(99, 65 + Math.round(((k + 1) / poseIndices.length) * 34));
+            if (k === 0 || k === poseIndices.length - 1 || k % 3 === 0) {
+              onProgress({
+                phase: 'pose',
+                pct,
+                framePct: 100,
+                message: `관절 AI 보강 ${k + 1}/${poseIndices.length} (${pct}%)`,
+              });
+            }
+          };
 
-      let usedWcPose = false;
-      if (decoderType === 'webcodecs' && sourceFile) {
-        try {
-          const wcPose = await decodeMp4SequentialFrames(
-            sourceFile,
-            targetTimesPose,
-            async (k, vf, _ptsSec, wcTkhdRot = 0) => {
-              if (signal.cancelled) return false;
-              const effRot = (wcTkhdRot && (vf.displayWidth !== vw || vf.displayHeight !== vh))
-                ? (rot.rotation + wcTkhdRot) % 360
-                : rot.rotation;
-              await processPoseFrame(k, vf, effRot);
-              return true;
-            },
-            { signal }
-          );
-          usedWcPose = Boolean(wcPose.supported && wcPose.delivered > 0);
-        } catch {
-          usedWcPose = false;
+          let usedWcPose = false;
+          if (decoderType === 'webcodecs' && sourceFile) {
+            try {
+              const wcPose = await decodeMp4SequentialFrames(
+                sourceFile,
+                targetTimesPose,
+                async (k, vf, _ptsSec, wcTkhdRot = 0) => {
+                  if (signal.cancelled) return false;
+                  const effRot = (wcTkhdRot && (vf.displayWidth !== vw || vf.displayHeight !== vh))
+                    ? (rot.rotation + wcTkhdRot) % 360
+                    : rot.rotation;
+                  await processPoseFrame(k, vf, effRot);
+                  return true;
+                },
+                { signal }
+              );
+              usedWcPose = Boolean(wcPose.supported && wcPose.delivered > 0);
+              if (usedWcPose) poseDecoderType = 'webcodecs_redecode';
+            } catch {
+              usedWcPose = false;
+            }
+          }
+          if (!usedWcPose) {
+            poseDecoderType = 'video_seek_redecode';
+            for (let k = 0; k < poseIndices.length; k++) {
+              if (signal.cancelled) break;
+              const fIdx = poseIndices[k];
+              await seekVideo(video, compactFrames[fIdx].time);
+              if (video.readyState !== undefined && video.readyState < 2) await waitForDecodedFrame(video, 400);
+              await processPoseFrame(k, video);
+              if (k % 2 === 0) await new Promise((r) => setTimeout(r, 0));
+            }
+          }
         }
-      }
-      if (!usedWcPose) {
-        for (let k = 0; k < poseIndices.length; k++) {
-          if (signal.cancelled) break;
-          const fIdx = poseIndices[k];
-          await seekVideo(video, compactFrames[fIdx].time);
-          if (video.readyState !== undefined && video.readyState < 2) await waitForDecodedFrame(video, 400);
-          await processPoseFrame(k, video);
-          if (k % 2 === 0) await new Promise((r) => setTimeout(r, 0));
-        }
+      } finally {
+        disposePoseFrameCache();
       }
       poseMs = nowMs() - tPose;
     } else if (!poseReady) {
+      disposePoseFrameCache();
       for (const f of compactFrames) {
         f.pose = makeEmptyPose('model_unavailable');
       }
     }
+  } else {
+    disposePoseFrameCache();
   }
 
   const totalMs = nowMs() - tStartTotal;
@@ -1204,6 +1319,8 @@ export async function analyzeVideoFrames(video, options) {
     duplicateCount,
     benchTiming: {
       decoderType,
+      poseDecoderType,
+      poseInputWidth: useSinglePassPoseCache ? poseW : width,
       preflightMs: Math.round(preflightMs),
       barbellMs: Math.round(barbellMs),
       poseInitMs: Math.round(poseInitMs),

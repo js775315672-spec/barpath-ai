@@ -145,6 +145,7 @@ export const EXERCISE_PROFILES = {
     phaseOrder: 'eccentric_first',
     requiresRailAxis: true,
     supportsLoadRecommendation: false,
+    supportsMachineRelativeRecommendation: true,
     mvt: 0.28,
     typicalRomCm: [35, 75],
     stickingZones: [
@@ -154,7 +155,7 @@ export const EXERCISE_PROFILES = {
     ],
     focusMetrics: ['레일축 이동거리', '레일 속도', '반복별 비교'],
     defaultView: 'side',
-    description: '사용자 지정 레일축(A→B) 기준 이동거리·속도 분석 (중량 추천/토크 보류)',
+    description: '레일축(A→B) 기준 이동거리·속도 분석 (기구 ID 입력 시 동일 기구 상대 추천)',
   },
   leg_press: {
     id: 'leg_press',
@@ -166,6 +167,7 @@ export const EXERCISE_PROFILES = {
     phaseOrder: 'eccentric_first',
     requiresRailAxis: true,
     supportsLoadRecommendation: false,
+    supportsMachineRelativeRecommendation: true,
     mvt: 0.28,
     typicalRomCm: [30, 70],
     stickingZones: [
@@ -175,7 +177,7 @@ export const EXERCISE_PROFILES = {
     ],
     focusMetrics: ['레일축 이동거리', '밀기 속도', '무릎 내각(2D)'],
     defaultView: 'side',
-    description: '사용자 지정 레일축(A→B) 기준 발판 이동거리·속도 분석 (중량 추천/토크 보류)',
+    description: '레일축(A→B) 기준 발판 이동거리·속도 분석 (기구 ID 입력 시 동일 기구 상대 추천)',
   },
   machine: {
     id: 'machine',

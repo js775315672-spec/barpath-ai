@@ -182,7 +182,8 @@ export function renderAITab(container, state, callbacks = {}) {
       <div class="ai-hero">
         <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
           <span class="card-title">세트 수행 분석 · ${escapeHtml(ex.nameKo)}</span>
-          <div style="display:flex; gap:5px;">
+          <div style="display:flex; gap:5px; flex-wrap:wrap;">
+            ${rec.recommendationMode === 'machine_relative' ? '<span class="badge badge-sky">기구 상대 추천</span>' : ''}
             <span class="badge ${relBadgeClass}">${escapeHtml(rec.reliabilityLabelKo || '신뢰도 보통')}</span>
             <span class="badge ${badgeCls}">${escapeHtml(rec.actionLabelKo)}</span>
           </div>
@@ -203,16 +204,16 @@ export function renderAITab(container, state, callbacks = {}) {
           <div class="score-meter">
             <div style="display:flex; justify-content:space-between; font-size:11px;">
               <span style="color:var(--muted)">피로 누적 지수</span>
-              <strong class="tabular">${rec.fatigueScore ?? '—'} / 100</strong>
+              <strong class="tabular">${rec.fatigueScore !== null && rec.fatigueScore !== undefined ? `${rec.fatigueScore} / 100` : '평가 불가'}</strong>
             </div>
             <div class="score-bar"><div style="width:${rec.fatigueScore ?? 0}%; background:${(rec.fatigueScore ?? 0) >= 65 ? 'var(--red)' : (rec.fatigueScore ?? 0) >= 40 ? 'var(--yellow)' : 'var(--green)'}"></div></div>
           </div>
           <div class="score-meter">
             <div style="display:flex; justify-content:space-between; font-size:11px;">
               <span style="color:var(--muted)">경로 · ROM 일관성</span>
-              <strong class="tabular">${rec.formScore ?? '—'} / 100</strong>
+              <strong class="tabular">${rec.formScore !== null && rec.formScore !== undefined ? `${rec.formScore} / 100` : '평가 불가'}</strong>
             </div>
-            <div class="score-bar"><div style="width:${rec.formScore ?? 0}%; background:${(rec.formScore ?? 0) >= 80 ? 'var(--green)' : (rec.formScore ?? 0) >= 65 ? 'var(--yellow)' : 'var(--red)'}"></div></div>
+            <div class="score-bar"><div style="width:${rec.formScore ?? 0}%; background:${rec.formScore === null || rec.formScore === undefined ? 'var(--muted)' : rec.formScore >= 80 ? 'var(--green)' : rec.formScore >= 65 ? 'var(--yellow)' : 'var(--red)'}"></div></div>
           </div>
         </div>
 

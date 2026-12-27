@@ -41,7 +41,7 @@ import {
 } from './engines/exporter.js';
 import { extractSourceVideoTimeline } from './engines/mp4Timeline.js';
 import { generateSyntheticDemoVideo } from './utils/demoGenerator.js';
-import { fmtDeg, fmtDistMm, fmtNum, fmtPct, fmtTime, fmtVel } from './utils/format.js';
+import { escapeHtml, fmtDeg, fmtDistMm, fmtNum, fmtPct, fmtTime, fmtVel } from './utils/format.js';
 import { renderOverlayFrame } from './ui/canvasRenderer.js';
 import { renderAnalysisTab } from './ui/analysisTab.js';
 import { renderHistoryTab } from './ui/historyTab.js';
@@ -49,12 +49,14 @@ import { renderAITab } from './ui/aiTab.js';
 import { renderMiniSparklineSVG } from './ui/charts.js';
 import { calculatePlateLoading } from './engines/plateCalculator.js';
 
+const APP_VERSION = '6.1.0';
 const poseEngine = new PoseAIEngine();
 
 const state = {
   activeTab: 'video',
   memberCode: localStorage.getItem('barpath_member_code') || 'ME-01',
   exerciseId: 'deadlift',
+  machineId: '',
   loadKg: null,
   videoId: null,
   analysisId: null,
@@ -323,7 +325,7 @@ function buildAppShell() {
         <div class="brand">
           <span class="brand-dot" aria-hidden="true"></span>
           <span class="brand-name">BARPATH AI</span>
-          <span class="brand-sub">OFFLINE VBT · POSE</span>
+          <span class="brand-sub">v6.1 · OFFLINE VBT</span>
         </div>
         <div class="topbar-controls">
           <select id="selExercise" class="top-select" aria-label="운동 종목 선택">
@@ -451,9 +453,12 @@ function buildAppShell() {
                 </div>
                 <button type="button" class="btn btn-sm active" id="btnToggleAutoSave" style="height:30px; font-size:11px;">자동 저장 ON</button>
               </div>
-              <div class="machine-rail-row" id="machineRailRow" style="display:none; align-items:center; justify-content:space-between; gap:6px; margin-top:4px; padding:5px 8px; border-radius:8px; background:var(--bg-elevated); border:1px solid var(--border); font-size:11px;">
+              <div class="machine-rail-row" id="machineRailRow" style="display:none; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; margin-top:4px; padding:5px 8px; border-radius:8px; background:var(--bg-elevated); border:1px solid var(--border); font-size:11px;">
                 <span id="lblMachineRailStatus" style="color:var(--sky);">레일축: 분석 시 자동 감지</span>
-                <button type="button" class="btn btn-sm btn-sky" id="btnModeRailQuick" style="min-height:26px; padding:2px 8px; font-size:11px;">수동 A→B 지정</button>
+                <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+                  <input id="inpMachineId" type="text" maxlength="24" placeholder="기구 ID (예: HS-01)" aria-label="기구 ID" value="${escapeHtml(state.machineId)}" style="width:118px; min-height:26px; padding:2px 6px; font-size:11px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:var(--text);" />
+                  <button type="button" class="btn btn-sm btn-sky" id="btnModeRailQuick" style="min-height:26px; padding:2px 8px; font-size:11px;">수동 A→B 지정</button>
+                </div>
               </div>
 
               <div id="analysisErrorBanner" class="analysis-error-banner" style="display:none;" role="alert"></div>
@@ -1191,6 +1196,7 @@ function recomputeAnalysis() {
   if (!state.rawFrames || state.rawFrames.length === 0) return;
   state.analysis = runPostProcessing(state.rawFrames, {
     exerciseId: state.exerciseId,
+    machineId: state.machineId.trim() || null,
     calibration: state.calibration,
     loadKg: state.loadKg,
     tiltDeg: state.tiltDeg,
@@ -1834,6 +1840,7 @@ async function runAnalysis() {
         analysisId: state.analysisId,
         memberCode: state.memberCode,
         exerciseId: state.exerciseId,
+        machineId: state.machineId.trim() || null,
         loadKg: state.loadKg,
         isDemo: false,
         learningEligible: elig.eligible,
@@ -2133,6 +2140,8 @@ async function refreshSessionsAndProfile() {
   const ex = getExerciseProfile(state.exerciseId);
   state.personalProfile = buildPersonalProfile(state.sessions, state.exerciseId, ex.mvt, {
     excludeSessionId: state.analysisId,
+    machineId: state.machineId.trim() || null,
+    isMachineRelative: Boolean(ex.supportsMachineRelativeRecommendation && !ex.supportsLoadRecommendation),
   });
   if (state.rawFrames) recomputeAnalysis();
 }
@@ -2190,6 +2199,7 @@ function refreshAnalysisTab() {
         analysisId: state.analysisId || null,
         memberCode: state.memberCode,
         exerciseId: state.exerciseId,
+        machineId: state.machineId.trim() || null,
         loadKg: state.loadKg,
         isDemo: false,
         learningEligible: elig.eligible,
@@ -2347,6 +2357,8 @@ function bindUIEvents() {
     state.chartOpts.showKnee = !isUpper;
     state.chartOpts.showHip = !isUpper;
     await refreshSessionsAndProfile();
+    updateQuickKPIs();
+    updateStatusBadges();
     if (state.rawFrames) recomputeAnalysis();
     if (state.activeTab === 'history') refreshHistoryTab();
     if (state.activeTab === 'ai') refreshAITab();
@@ -2363,6 +2375,10 @@ function bindUIEvents() {
     const v = Number(e.target.value);
     state.loadKg = e.target.value === '' || !Number.isFinite(v) ? null : v;
     if (state.rawFrames) recomputeAnalysis();
+  });
+  document.getElementById('inpMachineId')?.addEventListener('input', async (e) => {
+    state.machineId = String(e.target.value || '').slice(0, 24);
+    await refreshSessionsAndProfile();
   });
   document.getElementById('btnMemberPill').addEventListener('click', () => switchTab('history'));
 
@@ -3105,6 +3121,7 @@ function bindUIEvents() {
 
   // Read-only test & diagnostic hook (does not alter normal user behavior)
   window.__barpathTestExport = {
+    getAppVersion: () => APP_VERSION,
     getLastMeta: () => state.lastExportMeta,
     getSourceTimeline: () => state.sourceTimeline,
     getPlaybackRate: () => state.playbackRate,
@@ -3112,6 +3129,7 @@ function bindUIEvents() {
     getCacheHits: () => state.trackingCacheHits,
     getAnalysisSummary: () => (state.analysis ? {
       exerciseId: state.analysis.exerciseId,
+      machineId: state.analysis.machineId || null,
       width: state.analysis.width,
       height: state.analysis.height,
       totalFrames: state.analysis.frames?.length || 0,

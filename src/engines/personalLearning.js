@@ -96,8 +96,14 @@ export function evaluateLearningEligibility(analysis) {
     reasons.push('데모 영상');
   }
   const supportsLoad = Boolean(analysis.exerciseConfig?.supportsLoadRecommendation ?? true);
+  const supportsMachineRel = Boolean(analysis.exerciseConfig?.supportsMachineRelativeRecommendation);
+  const machineId = typeof analysis.machineId === 'string' && analysis.machineId.trim() ? analysis.machineId.trim() : null;
   if (!supportsLoad) {
-    reasons.push('중량 학습 미지원 종목');
+    if (!supportsMachineRel || !machineId) {
+      reasons.push(supportsMachineRel ? '기구 ID 미입력 (동일 기구 상대 학습 필요)' : '중량 학습 미지원 종목');
+    } else if (!analysis.railAxis) {
+      reasons.push('레일축(A→B) 미설정');
+    }
   }
   if (!Number.isFinite(analysis.loadKg) || analysis.loadKg <= 0) {
     reasons.push('중량 미입력');
@@ -130,6 +136,7 @@ function normalizeSessionRecord(session) {
     id,
     memberCode,
     exerciseId: String(session.exerciseId || 'deadlift'),
+    machineId: session.machineId ? String(session.machineId).trim() : null,
     createdAt: session.createdAt || new Date().toISOString(),
     loadKg: Number.isFinite(session.loadKg) ? session.loadKg : null,
     tier: session.tier === 'archive' ? 'archive' : 'active',
@@ -270,8 +277,16 @@ function linearRegression(points) {
  */
 export function buildPersonalProfile(sessions, exerciseId, exerciseMvt = 0.15, options = {}) {
   const excludeId = options.excludeSessionId || null;
+  const filterMachineId = typeof options.machineId === 'string' && options.machineId.trim()
+    ? options.machineId.trim()
+    : null;
+  const isMachineRelative = Boolean(options.isMachineRelative);
   const cleanSessions = sessions.filter(
-    (s) => !s.isDemo && s.learningEligible !== false && (!excludeId || s.id !== excludeId)
+    (s) =>
+      !s.isDemo &&
+      s.learningEligible !== false &&
+      (!excludeId || s.id !== excludeId) &&
+      (!filterMachineId || s.machineId === filterMachineId)
   );
   const tiered = applyActiveArchiveTiering(cleanSessions).filter((s) => s.exerciseId === exerciseId);
   const active = tiered.filter((s) => s.tier === 'active');
@@ -303,15 +318,16 @@ export function buildPersonalProfile(sessions, exerciseId, exerciseMvt = 0.15, o
     if (!disqualificationReason) {
       const lvReg = linearRegression(lvPoints);
       if (lvReg && lvReg.slope < -0.0002) {
-        const e1RM = (exerciseMvt - lvReg.intercept) / lvReg.slope;
-        const validExtrap = Number.isFinite(e1RM) && e1RM >= maxLoad && e1RM <= maxLoad * 1.65;
+        const e1RM = isMachineRelative ? null : (exerciseMvt - lvReg.intercept) / lvReg.slope;
+        const validExtrap = isMachineRelative || (Number.isFinite(e1RM) && e1RM >= maxLoad && e1RM <= maxLoad * 1.65);
         if (validExtrap) {
           const bandHalf = Math.max(0.02, lvReg.residualStdErr);
           const predictVelocity = (loadKg) => lvReg.slope * loadKg + lvReg.intercept;
           lvProfile = {
             ...lvReg,
-            mvt: exerciseMvt,
+            mvt: isMachineRelative ? null : exerciseMvt,
             estimatedE1RM: e1RM,
+            isMachineRelative,
             predictVelocity,
             predictVelocityWithBand: (loadKg) => {
               const vel = predictVelocity(loadKg);
@@ -323,24 +339,24 @@ export function buildPersonalProfile(sessions, exerciseId, exerciseMvt = 0.15, o
           };
         } else {
           lvProfile = {
-            slope: null, intercept: null, r2: null, residualStdErr: null, n: lvPoints.length, mvt: exerciseMvt,
-            estimatedE1RM: null, predictVelocity: null, predictVelocityWithBand: null, points: lvPoints,
+            slope: null, intercept: null, r2: null, residualStdErr: null, n: lvPoints.length, mvt: isMachineRelative ? null : exerciseMvt,
+            estimatedE1RM: null, isMachineRelative, predictVelocity: null, predictVelocityWithBand: null, points: lvPoints,
             isQualified: false,
             disqualificationReason: '외삽된 e1RM 범위가 비정상적으로 커서 보류했습니다.',
           };
         }
       } else {
         lvProfile = {
-          slope: null, intercept: null, r2: null, residualStdErr: null, n: lvPoints.length, mvt: exerciseMvt,
-          estimatedE1RM: null, predictVelocity: null, predictVelocityWithBand: null, points: lvPoints,
+          slope: null, intercept: null, r2: null, residualStdErr: null, n: lvPoints.length, mvt: isMachineRelative ? null : exerciseMvt,
+          estimatedE1RM: null, isMachineRelative, predictVelocity: null, predictVelocityWithBand: null, points: lvPoints,
           isQualified: false,
           disqualificationReason: '중량 증가에 따른 속도 감소 경향이 뚜렷하지 않습니다.',
         };
       }
     } else {
       lvProfile = {
-        slope: null, intercept: null, r2: null, residualStdErr: null, n: lvPoints.length, mvt: exerciseMvt,
-        estimatedE1RM: null, predictVelocity: null, predictVelocityWithBand: null, points: lvPoints,
+        slope: null, intercept: null, r2: null, residualStdErr: null, n: lvPoints.length, mvt: isMachineRelative ? null : exerciseMvt,
+        estimatedE1RM: null, isMachineRelative, predictVelocity: null, predictVelocityWithBand: null, points: lvPoints,
         isQualified: false,
         disqualificationReason,
       };
