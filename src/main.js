@@ -50,7 +50,7 @@ import { renderAITab } from './ui/aiTab.js';
 import { renderMiniSparklineSVG } from './ui/charts.js';
 import { calculatePlateLoading } from './engines/plateCalculator.js';
 
-const APP_VERSION = '7.2.1';
+const APP_VERSION = '8.0.0';
 const poseEngine = new PoseAIEngine();
 
 const state = {
@@ -128,6 +128,7 @@ const state = {
   editingSessionId: null,
   tabScrollPos: {},
 
+  trackerEngine: 'focus',
   patchRadius: 18,
   searchRadius: 38,
   stabilizationEnabled: true,
@@ -334,7 +335,7 @@ function buildAppShell() {
         <div class="brand">
           <span class="brand-dot" aria-hidden="true"></span>
           <span class="brand-name">BARPATH AI</span>
-          <span class="brand-sub">v7.2.1 · TRACK-FIX</span>
+          <span class="brand-sub">v8.0 · MAX CORE</span>
         </div>
         <div class="topbar-controls">
           <select id="selExercise" class="top-select" aria-label="운동 종목 선택">
@@ -582,6 +583,14 @@ function buildAppShell() {
                     <option value="right">우측 기준</option>
                   </select>
                   <button id="btnReanalyze" class="btn btn-sm" type="button" disabled>재분석</button>
+                </div>
+                <div class="slider-row">
+                  <span>추적 엔진</span>
+                  <select id="selTrackerEngine" class="top-select" style="height:28px; flex:1;" aria-label="바벨 추적 엔진 선택">
+                    <option value="focus"${state.trackerEngine === 'focus' ? ' selected' : ''}>Focus MAX (권장)</option>
+                    <option value="multi"${state.trackerEngine === 'multi' ? ' selected' : ''}>Multi 회전·크기</option>
+                    <option value="zncc_v7"${state.trackerEngine === 'zncc_v7' ? ' selected' : ''}>Legacy ZNCC v7</option>
+                  </select>
                 </div>
                 <div class="slider-row">
                   <span>추적 영역</span>
@@ -1570,7 +1579,7 @@ async function runAnalysis() {
     : 'none';
   const effPoseEnabled = isPreview ? false : Boolean(state.poseAIEnabled);
   const roiKey = state.manualLifterRoi ? `${Math.round(state.manualLifterRoi.minX * 100)}_${Math.round(state.manualLifterRoi.minY * 100)}` : 'auto';
-  const cacheKey = `${state.videoId}|${state.rotationDeg}|${state.trimStart}|${state.trimEnd ?? 'end'}|${mode}|${tpKey}|p:${effPoseEnabled ? 1 : 0}|pm:${state.poseRunningMode}|rr:${state.enableRotationRescue ? 1 : 0}|lr:${roiKey}|s:${state.stabilizationEnabled ? 1 : 0}`;
+  const cacheKey = `${state.videoId}|${state.rotationDeg}|${state.trimStart}|${state.trimEnd ?? 'end'}|${mode}|${tpKey}|te:${state.trackerEngine}|p:${effPoseEnabled ? 1 : 0}|pm:${state.poseRunningMode}|rr:${state.enableRotationRescue ? 1 : 0}|lr:${roiKey}|s:${state.stabilizationEnabled ? 1 : 0}`;
   const cached = state.trackingCache.get(cacheKey);
   if (cached && Array.isArray(cached.frames) && cached.frames.length > 0 && !cached.initFailed) {
     state.trackingCacheHits++;
@@ -1645,6 +1654,7 @@ async function runAnalysis() {
       fps: runFps,
       maxAnalysisWidth: runMaxW,
       poseStride: runStride,
+      trackerEngine: state.trackerEngine,
       patchRadius: state.patchRadius,
       searchRadius: state.searchRadius,
       enableStabilization: state.stabilizationEnabled,
@@ -2182,6 +2192,7 @@ function bindCanvasPointerEvents() {
           width: state.analysisWidth,
           height: state.analysisHeight,
           rotationDeg: state.rotationDeg,
+          trackerEngine: state.trackerEngine,
           patchRadius: state.patchRadius,
           searchRadius: state.searchRadius,
         });
@@ -2908,6 +2919,13 @@ function bindUIEvents() {
   document.getElementById('btnAutoPlate').addEventListener('click', () => runAutoPlateAndCal(false));
   document.getElementById('btnCalAutoQuick').addEventListener('click', () => runAutoPlateAndCal(true));
 
+  // Tracker engine selector (v8.0 MAX CORE)
+  document.getElementById('selTrackerEngine')?.addEventListener('change', (e) => {
+    const val = e.target.value;
+    state.trackerEngine = val === 'zncc_v7' ? 'zncc_v7' : (val === 'multi' ? 'multi' : 'focus');
+    showToast(`추적 엔진 변경: ${state.trackerEngine === 'focus' ? 'Focus MAX' : state.trackerEngine === 'multi' ? 'Multi 회전·크기' : 'Legacy ZNCC v7'}`);
+  });
+
   // Sliders
   document.getElementById('rngPatch').addEventListener('input', (e) => {
     state.patchRadius = Number(e.target.value);
@@ -3307,6 +3325,13 @@ function bindUIEvents() {
       cameraView: state.analysis?.poseSummary?.cameraView || null,
       recommendation: state.analysis?.recommendation || null,
     }),
+    setTrackerEngine: (engine) => {
+      state.trackerEngine = engine === 'zncc_v7' ? 'zncc_v7' : (engine === 'multi' ? 'multi' : 'focus');
+      const sel = document.getElementById('selTrackerEngine');
+      if (sel) sel.value = state.trackerEngine;
+      return state.trackerEngine;
+    },
+    getTrackerEngine: () => state.trackerEngine,
     setPoseRunningMode: (mode) => {
       state.poseRunningMode = mode === 'IMAGE' ? 'IMAGE' : 'VIDEO';
       const sel = document.getElementById('selPoseRunMode');
@@ -3332,6 +3357,7 @@ function bindUIEvents() {
         width: state.analysisWidth,
         height: state.analysisHeight,
         rotationDeg: state.rotationDeg,
+        trackerEngine: state.trackerEngine,
         patchRadius: state.patchRadius,
         searchRadius: state.searchRadius,
       });

@@ -392,3 +392,144 @@ export class BackgroundStabilizer {
     };
   }
 }
+
+/**
+ * Inverts known Brown-Conrady lens distortion via fixed-point iteration.
+ * Returns { x, y } unchanged when lens is null/undefined; returns null if unstable or invalid.
+ */
+export function undistortPoint(x, y, lens = null) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  if (!lens) return { x, y };
+  const { fx, fy, cx, cy, k1 = 0, k2 = 0, k3 = 0, p1 = 0, p2 = 0 } = lens;
+  if (
+    !Number.isFinite(fx) || fx <= 0 ||
+    !Number.isFinite(fy) || fy <= 0 ||
+    ![cx, cy, k1, k2, k3, p1, p2].every(Number.isFinite)
+  ) {
+    return null;
+  }
+  const u = (x - cx) / fx;
+  const v = (y - cy) / fy;
+  let a = u;
+  let b = v;
+  for (let i = 0; i < 20; i++) {
+    const r = a * a + b * b;
+    const f = 1 + r * (k1 + r * (k2 + k3 * r));
+    if (!Number.isFinite(f) || f < 0.1) return null;
+    const s = (u - 2 * p1 * a * b - p2 * (r + 2 * a * a)) / f;
+    const t = (v - p1 * (r + 2 * b * b) - 2 * p2 * a * b) / f;
+    if (Math.hypot(a - s, b - t) < 1e-9) {
+      return { x: s * fx + cx, y: t * fy + cy };
+    }
+    a = s;
+    b = t;
+  }
+  return null;
+}
+
+/**
+ * Builds an image-to-plane 3x3 homography from 4 ordered coplanar corners and known plane dimensions.
+ * Adapted from BARPATH_Tracking_Engine_MAX core/motion.js planarReference().
+ */
+export function computePlanarHomography(corners, widthPx, heightPx, lens = null) {
+  if (
+    !Array.isArray(corners) || corners.length !== 4 ||
+    !Number.isFinite(widthPx) || widthPx <= 0 ||
+    !Number.isFinite(heightPx) || heightPx <= 0
+  ) {
+    return null;
+  }
+  const p = corners.map((c) => (c && Number.isFinite(c.x) && Number.isFinite(c.y) ? undistortPoint(c.x, c.y, lens) : null));
+  if (p.some((z) => !z)) return null;
+
+  const matrix = [];
+  let orientation = 0;
+  for (let i = 0; i < 4; i++) {
+    const { x, y } = p[i];
+    const b = p[(i + 1) % 4];
+    const c = p[(i + 2) % 4];
+    const cross = (b.x - x) * (c.y - b.y) - (b.y - y) * (c.x - b.x);
+    if (Math.abs(cross) < 16 || Math.hypot(b.x - x, b.y - y) < 4 || orientation * cross < 0) {
+      return null;
+    }
+    orientation = Math.sign(cross);
+    const u = i === 1 || i === 2 ? widthPx : 0;
+    const v = i >= 2 ? heightPx : 0;
+    matrix.push(
+      [x, y, 1, 0, 0, 0, -u * x, -u * y, u],
+      [0, 0, 0, x, y, 1, -v * x, -v * y, v]
+    );
+  }
+
+  for (let i = 0; i < 8; i++) {
+    let best = i;
+    for (let j = i + 1; j < 8; j++) {
+      if (Math.abs(matrix[j][i]) > Math.abs(matrix[best][i])) best = j;
+    }
+    [matrix[best], matrix[i]] = [matrix[i], matrix[best]];
+    const div = matrix[i][i];
+    if (Math.abs(div) < 1e-9) return null;
+    for (let j = i; j <= 8; j++) matrix[i][j] /= div;
+    for (let k = 0; k < 8; k++) {
+      if (k !== i) {
+        const f = matrix[k][i];
+        for (let j = i; j <= 8; j++) matrix[k][j] -= f * matrix[i][j];
+      }
+    }
+  }
+  const H = matrix.map((r) => r[8]).concat(1);
+  if (!H.every(Number.isFinite)) return null;
+  return { H, widthPx, heightPx };
+}
+
+/**
+ * Projects an image point into the rectified reference plane defined by computePlanarHomography().
+ */
+export function rectifyPlanarPoint(pt, plane) {
+  if (!plane || !pt) return pt;
+  const { H, widthPx: w, heightPx: h } = plane;
+  if (
+    !Array.isArray(H) || H.length !== 9 || !H.every(Number.isFinite) ||
+    !Number.isFinite(w) || w <= 0 || !Number.isFinite(h) || h <= 0 ||
+    !Number.isFinite(pt.x) || !Number.isFinite(pt.y)
+  ) {
+    return null;
+  }
+  const z = pt.x * H[6] + pt.y * H[7] + H[8];
+  if (!Number.isFinite(z) || Math.abs(z) < 1e-9) return null;
+  const x = (pt.x * H[0] + pt.y * H[1] + H[2]) / z;
+  const y = (pt.x * H[3] + pt.y * H[4] + H[5]) / z;
+  return x >= -1e-5 && x <= w + 1e-5 && y >= -1e-5 && y <= h + 1e-5 ? { x, y } : null;
+}
+
+/**
+ * Validates an oblique circular plate ellipse via two orthogonal chord pairs (major & minor).
+ */
+export function validateEllipseChords(majorA, majorB, minorA, minorB, lens = null) {
+  const axisFrom = (a, b) => {
+    if (!a || !b || ![a.x, a.y, b.x, b.y].every(Number.isFinite)) return null;
+    const p = undistortPoint(a.x, a.y, lens);
+    const q = undistortPoint(b.x, b.y, lens);
+    if (!p || !q) return null;
+    const len = Math.hypot(q.x - p.x, q.y - p.y);
+    if (len < 4) return null;
+    return { axis: [(q.x - p.x) / len, (q.y - p.y) / len], lengthPx: len };
+  };
+  const u = axisFrom(majorA, majorB);
+  const v = axisFrom(minorA, minorB);
+  if (!u || !v || u.lengthPx < 20 || v.lengthPx > u.lengthPx) return null;
+  const dot = Math.abs(u.axis[0] * v.axis[0] + u.axis[1] * v.axis[1]);
+  const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  const cMaj = mid(majorA, majorB);
+  const cMin = mid(minorA, minorB);
+  const offsetPx = Math.hypot(cMaj.x - cMin.x, cMaj.y - cMin.y);
+  return {
+    diameterPx: u.lengthPx,
+    minorPx: v.lengthPx,
+    aspect: v.lengthPx / u.lengthPx,
+    offsetPx,
+    centre: mid(cMaj, cMin),
+    consistent: dot < 0.18 && offsetPx < u.lengthPx * 0.06,
+  };
+}
+

@@ -43,7 +43,7 @@ function verifyRepAgainstFrames(rep, frames) {
   if (!rep || rep.isIncomplete) return false;
   if (!Number.isFinite(rep.meanConcentricVel) || rep.meanConcentricVel <= 0.02) return false;
   if (Number.isFinite(rep.concentricCoverageRatio) && rep.concentricCoverageRatio < 0.75) return false;
-  if (Number.isFinite(rep.meanConcentricConf) && rep.meanConcentricConf < 0.62) return false;
+  if (Number.isFinite(rep.meanConcentricConf) && rep.meanConcentricConf < 0.72) return false;
 
   if (Array.isArray(frames) && frames.length > 0) {
     const rawStart = Number.isFinite(rep.concentricStartFrame) ? rep.concentricStartFrame : rep.startFrame;
@@ -54,11 +54,21 @@ function verifyRepAgainstFrames(rep, frames) {
       if (e >= s) {
         let tracked = 0;
         let span = 0;
+        let confSum = 0;
+        let confCount = 0;
         for (let i = s; i <= e; i++) {
           span++;
-          if (frames[i] && frames[i].tracked === true) tracked++;
+          const f = frames[i];
+          if (f && f.tracked === true) {
+            tracked++;
+            if (Number.isFinite(f.confidence)) {
+              confSum += f.confidence;
+              confCount++;
+            }
+          }
         }
         if (span > 0 && tracked / span < 0.75) return false;
+        if (confCount > 0 && confSum / confCount < 0.72) return false;
       }
     }
   }
@@ -80,11 +90,28 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
   let totalFrames = 0;
   let lostCount = reportedLostCount;
   let trackingSuccessPct = null;
+  let meanTrackedConf = null;
+  let lowConfRatio = null;
   if (frames && frames.length > 0) {
     totalFrames = frames.length;
-    const actualTrackedFrames = frames.filter((f) => f && f.tracked === true).length;
-    lostCount = Math.max(reportedLostCount, totalFrames - actualTrackedFrames);
+    const actualTrackedFrames = frames.filter((f) => f && f.tracked === true);
+    lostCount = Math.max(reportedLostCount, totalFrames - actualTrackedFrames.length);
     trackingSuccessPct = ((totalFrames - lostCount) / totalFrames) * 100;
+
+    let confSum = 0;
+    let confCount = 0;
+    let lowConfCount = 0;
+    for (const f of actualTrackedFrames) {
+      if (Number.isFinite(f.confidence)) {
+        confSum += f.confidence;
+        confCount++;
+        if (f.confidence < 0.65) lowConfCount++;
+      }
+    }
+    if (confCount > 0) {
+      meanTrackedConf = confSum / confCount;
+      lowConfRatio = lowConfCount / confCount;
+    }
   } else if (Number.isFinite(analysis?.trackingSuccessPct)) {
     trackingSuccessPct = Math.max(0, Math.min(100, analysis.trackingSuccessPct));
   }
@@ -189,6 +216,13 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
     missingReasons.push(`추적 성공률 부족 (${trackingSuccessPct.toFixed(0)}% < 80%)으로 중량 추천을 차단했습니다.`);
     warnings.push('원판 중심을 다시 지정하거나 정밀 분석으로 재추적하세요.');
   }
+  if (meanTrackedConf !== null && meanTrackedConf < 0.78) {
+    missingReasons.push(`평균 추적 신뢰도 부족 (${(meanTrackedConf * 100).toFixed(0)}% < 78%)으로 중량 추천을 차단했습니다.`);
+    warnings.push('원판 중심을 다시 지정하거나 정밀 분석으로 재추적하세요.');
+  } else if (lowConfRatio !== null && lowConfRatio > 0.20) {
+    missingReasons.push(`저신뢰 추적 프레임 비율 과다 (${Math.round(lowConfRatio * 100)}% > 20%)으로 중량 추천을 차단했습니다.`);
+    warnings.push('가림·회전이 적은 위치로 추적점을 재지정하세요.');
+  }
   if (verifiedValidReps.length === 0) {
     const msg = lostCount > 0
       ? `추적 손실(${lostCount}프레임) 또는 불완전 구간으로 검증된 유효 반복이 0회입니다.`
@@ -209,7 +243,7 @@ export function recommendNextSet(analysis, personalProfile, exerciseConfig, subj
     return blockedResult('insufficient', '추천 보류', missingReasons[0], missingReasons, warnings, {
       recommendationMode: isMachineRelative ? 'machine_relative' : 'free_weight',
       machineId,
-      factorScores: { trackingSuccessPct, verifiedValidReps: verifiedValidReps.length, rejectedByCrossCheck },
+      factorScores: { trackingSuccessPct, meanTrackedConf, verifiedValidReps: verifiedValidReps.length, rejectedByCrossCheck },
     });
   }
 

@@ -362,3 +362,144 @@ export class Kalman2D {
   }
 }
 
+/**
+ * Weighted local quadratic regression on physical timestamps (PTS).
+ * Adapted from BARPATH_Tracking_Engine_MAX core/motion.js smooth().
+ * Fits position, velocity, and acceleration jointly using time-radius scaling z = (t - t_i)/h
+ * for numerical stability on small VFR frame intervals. Strictly segments across null values
+ * and gaps > maxGapSec so lost frames are NEVER bridged.
+ */
+export function localQuadraticKinematics(values, times, confidences = null, options = {}) {
+  const n = Array.isArray(values) ? values.length : 0;
+  const s = new Array(n).fill(null);
+  const v = new Array(n).fill(null);
+  const a = new Array(n).fill(null);
+  if (n === 0) return { s, v, a };
+
+  const windowSec = Number.isFinite(options.windowSec) && options.windowSec > 0
+    ? Math.max(0.018, Math.min(0.3, options.windowSec))
+    : 0.085;
+  const maxGapSec = Number.isFinite(options.maxGapSec) && options.maxGapSec > 0
+    ? options.maxGapSec
+    : 0.10;
+  const minPoints = Number.isFinite(options.minPoints) && options.minPoints >= 3
+    ? Math.round(options.minPoints)
+    : 5;
+
+  // Build contiguous valid runs respecting BOTH null gaps and time gaps > maxGapSec
+  const runs = [];
+  let cur = null;
+  for (let i = 0; i < n; i++) {
+    const val = values[i];
+    const t = times?.[i];
+    if (isFiniteNum(val) && isFiniteNum(t)) {
+      if (!cur) {
+        cur = [i];
+      } else {
+        const prevIdx = cur[cur.length - 1];
+        if (t - times[prevIdx] > maxGapSec + 1e-4) {
+          runs.push(cur);
+          cur = [i];
+        } else {
+          cur.push(i);
+        }
+      }
+    } else if (cur) {
+      runs.push(cur);
+      cur = null;
+    }
+  }
+  if (cur) runs.push(cur);
+
+  for (const run of runs) {
+    const m = run.length;
+    if (m === 1) {
+      const idx = run[0];
+      s[idx] = values[idx];
+      continue;
+    }
+    if (m === 2) {
+      const i0 = run[0];
+      const i1 = run[1];
+      s[i0] = values[i0];
+      s[i1] = values[i1];
+      const dt = times[i1] - times[i0];
+      if (dt > 1e-6) {
+        const slope = (values[i1] - values[i0]) / dt;
+        v[i0] = slope;
+        v[i1] = slope;
+      }
+      continue;
+    }
+
+    const minimum = Math.min(m, minPoints);
+    for (let i = 0; i < m; i++) {
+      const idx = run[i];
+      const tCur = times[idx];
+      const rawCur = values[idx];
+
+      let L = i;
+      let H = i;
+      while (L > 0 && tCur - times[run[L - 1]] <= windowSec && i - L < 30) L--;
+      while (H < m - 1 && times[run[H + 1]] - tCur <= windowSec && H - i < 30) H++;
+      while (H - L + 1 < minimum) {
+        if (H === m - 1 || (L > 0 && tCur - times[run[L - 1]] < times[run[H + 1]] - tCur)) {
+          L--;
+        } else {
+          H++;
+        }
+      }
+
+      const h = Math.max(0.0001, tCur - times[run[L]], times[run[H]] - tCur);
+      let sw = 0;
+      let sx = 0;
+      let sxx = 0;
+      let sxxx = 0;
+      let sxxxx = 0;
+      let sy = 0;
+      let sxy = 0;
+      let sxxy = 0;
+      for (let p = L; p <= H; p++) {
+        const pidx = run[p];
+        const z = (times[pidx] - tCur) / h;
+        const zz = z * z;
+        const dy = values[pidx] - rawCur;
+        const rawConf = confidences ? confidences[pidx] : 1.0;
+        const conf = isFiniteNum(rawConf) ? Math.max(0.05, Math.min(1, rawConf)) : 1.0;
+        const w = (1 - 0.42 * zz) * (0.25 + 0.75 * conf);
+        sw += w;
+        sx += w * z;
+        sxx += w * zz;
+        sxxx += w * zz * z;
+        sxxxx += w * zz * zz;
+        sy += w * dy;
+        sxy += w * dy * z;
+        sxxy += w * dy * zz;
+      }
+
+      const A = sxx - (sx * sx) / sw;
+      const B = sxxx - (sx * sxx) / sw;
+      const C = sxxxx - (sxx * sxx) / sw;
+      const U = sxy - (sx * sy) / sw;
+      const V = sxxy - (sxx * sy) / sw;
+      const det = A * C - B * B;
+
+      if (H - L >= 2 && det > 1e-10) {
+        const b = (C * U - B * V) / det;
+        const c = (A * V - B * U) / det;
+        s[idx] = rawCur + (sy - b * sx - c * sxx) / sw;
+        v[idx] = b / h;
+        a[idx] = (2 * c) / (h * h);
+      } else {
+        s[idx] = rawCur;
+        const jIdx = run[Math.max(0, i - 1)];
+        const kIdx = run[Math.min(m - 1, i + 1)];
+        const dt = times[kIdx] - times[jIdx];
+        v[idx] = dt > 1e-6 ? (values[kIdx] - values[jIdx]) / dt : null;
+        a[idx] = null;
+      }
+    }
+  }
+
+  return { s, v, a };
+}

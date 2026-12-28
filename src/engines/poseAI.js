@@ -1989,7 +1989,7 @@ export function toPoseLabSchema(analysis) {
 
   return {
     schema: 'barpath.pose/1',
-    appVersion: '7.2.1',
+    appVersion: '8.0.0',
     exercise: analysis?.exerciseId || 'custom',
     model: 'mediapipe-pose-lite',
     track: { width, height, rotation: 0 },

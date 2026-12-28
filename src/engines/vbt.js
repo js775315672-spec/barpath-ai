@@ -13,12 +13,10 @@
  */
 
 import {
-  centralDifferenceVelocity,
-  computeAcceleration,
   computeMean,
   computeMedian,
+  localQuadraticKinematics,
   movingMedianFilter,
-  savitzkyGolaySmooth,
 } from './signal.js';
 import { toRealWorldCm } from './calibration.js';
 
@@ -189,14 +187,24 @@ export function computeKinematics(frames, calibration = null, options = {}) {
     rawPerpPx[i] = proj.perp;
   }
 
-  // Median-cleaned raw axial positions preserve exact plateau/endpoint ROM (no SG shrinkage)
+  // Median-cleaned raw axial positions preserve exact plateau/endpoint ROM (no smoothing shrinkage)
   const medianAxialPx = movingMedianFilter(rawAxialPx, 3);
-  const smoothUpPx = savitzkyGolaySmooth(medianAxialPx, 7);
-  const smoothXPx = savitzkyGolaySmooth(movingMedianFilter(rawPerpPx, 3), 7);
+  const confidences = frames.map((f) => (f && f.tracked && Number.isFinite(f.confidence) ? f.confidence : 1.0));
+  const windowSec = Number.isFinite(options.windowSec) ? options.windowSec : 0.085;
+  const axialKin = localQuadraticKinematics(rawAxialPx, times, confidences, {
+    windowSec,
+    maxGapSec: MAX_BRIDGE_GAP_SEC,
+  });
+  const perpKin = localQuadraticKinematics(rawPerpPx, times, confidences, {
+    windowSec,
+    maxGapSec: MAX_BRIDGE_GAP_SEC,
+  });
 
-  const vyPxS = centralDifferenceVelocity(smoothUpPx, times);
-  const vxPxS = centralDifferenceVelocity(smoothXPx, times);
-  const accPxS2 = computeAcceleration(vyPxS, times);
+  const smoothUpPx = axialKin.s;
+  const smoothXPx = perpKin.s;
+  const vyPxS = axialKin.v;
+  const vxPxS = perpKin.v;
+  const accPxS2 = axialKin.a;
 
   const hasCal = Boolean(calibration && Number.isFinite(calibration.mmPerPx) && calibration.mmPerPx > 0);
   const mPerPx = hasCal ? calibration.mmPerPx / 1000 : null;

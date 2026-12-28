@@ -227,7 +227,7 @@ describe('BARPATH AI v7.1 — Selective Pose Lab v1 Integration', () => {
       frames: [{ frameIdx: 0, time: 0.0, pose: p0 }],
     });
     expect(schemaOut.schema).toBe('barpath.pose/1');
-    expect(['7.1.0', '7.2.0', '7.2.1']).toContain(schemaOut.appVersion);
+    expect(['7.1.0', '7.2.0', '7.2.1', '8.0.0']).toContain(schemaOut.appVersion);
     expect(schemaOut.frames[0].joints.LE.direct).toBe(true);
     expect(schemaOut.frames[0].joints.LE.reliable).toBe(true);
     expect(schemaOut.frames[0].metrics.angles3D).toBeNull();

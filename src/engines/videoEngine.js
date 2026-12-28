@@ -3,8 +3,36 @@
  */
 
 import { BackgroundStabilizer } from './calibration.js';
+import { FocusBarbellTracker } from './focusTracker.js';
 import { ZNCCTracker, extractGrayscale, extractGrayscaleROI, summarizeTrackerDiagnostics } from './tracker.js';
 import { decodeMp4SequentialFrames } from './mp4Demuxer.js';
+
+function createBarbellTracker(engineName, opts) {
+  const name = engineName === 'zncc_v7' ? 'zncc_v7' : (engineName === 'multi' ? 'multi' : 'focus');
+  if (name === 'zncc_v7') {
+    return new ZNCCTracker({
+      patchRadius: opts.patchRadius,
+      searchRadius: opts.searchRadius,
+      confidenceThreshold: opts.confidenceThreshold,
+      reacquireThreshold: Math.min(0.75, opts.confidenceThreshold + 0.1),
+      horizontalCorridorRatio: opts.horizontalCorridorRatio,
+      plateRadiusHint: opts.plateRadiusHint,
+      hybridMode: opts.hybridMode,
+    });
+  }
+  return new FocusBarbellTracker({
+    mode: name === 'multi' ? 'multi' : 'focus',
+    plateRadiusHint: opts.plateRadiusHint,
+    horizontalCorridorRatio: opts.horizontalCorridorRatio,
+    confidenceThreshold: opts.confidenceThreshold,
+  });
+}
+
+function resolveBarState(res) {
+  if (res?.barState) return res.barState;
+  if (res?.tracked) return res.status === 'reacquired' ? 'REACQUIRED' : 'TRACKED';
+  return res?.status === 'occluded' ? 'OCCLUDED' : 'LOST';
+}
 
 /**
  * Computes rotated canvas dimensions for 0, 90, 180, 270 degree rotation.
@@ -667,11 +695,13 @@ export async function analyzeVideoFrames(video, options) {
     poseEngine.enableRotationRescue = enableRotationRescue;
   }
 
-  const tracker = new ZNCCTracker({
+  const trackerEngine = options.trackerEngine === 'zncc_v7'
+    ? 'zncc_v7'
+    : (options.trackerEngine === 'multi' ? 'multi' : 'focus');
+  const tracker = createBarbellTracker(trackerEngine, {
     patchRadius: adjPatch,
     searchRadius: adjSearch,
     confidenceThreshold,
-    reacquireThreshold: Math.min(0.75, confidenceThreshold + 0.1),
     horizontalCorridorRatio: options.requiresRailAxis ? 0.50 : 0.26,
     plateRadiusHint: plateRadiusPx,
     hybridMode: options.hybridMode !== undefined ? Boolean(options.hybridMode) : true,
@@ -960,7 +990,9 @@ export async function analyzeVideoFrames(video, options) {
       ellipseScore: trackRes.ellipseScore ?? 0,
       trackerMethodUsed: trackRes.trackerMethodUsed || (trackRes.tracked ? 'zncc_roi' : 'lost'),
       failureStage: trackRes.failureStage ?? null,
+      margin: trackRes.margin ?? null,
       status: trackRes.status,
+      barState: resolveBarState(trackRes),
       camDx,
       camDy,
       camTotalDx,
@@ -970,7 +1002,7 @@ export async function analyzeVideoFrames(video, options) {
     return trackRes;
   };
 
-  // === TIER 1: WebCodecs zero-seek sequential MP4 decoding (refIdx 0..240 & local MP4) ===
+  // === TIER 1: WebCodecs zero-seek sequential MP4 decoding (refIdx 0..420 & local MP4) ===
   let usedWebCodecsPhase1 = false;
   let wcGrayCache = null;
   let wcOrientationVerified = false;
@@ -980,7 +1012,7 @@ export async function analyzeVideoFrames(video, options) {
   let verifiedWcRot = null;
   if (
     refIdx >= 0 &&
-    refIdx <= 240 &&
+    refIdx <= 420 &&
     sourceFile &&
     typeof sourceFile.slice === 'function' &&
     typeof VideoDecoder !== 'undefined' &&
@@ -1149,7 +1181,9 @@ export async function analyzeVideoFrames(video, options) {
               ellipseScore: trackRes.ellipseScore ?? 0,
               trackerMethodUsed: trackRes.trackerMethodUsed || (trackRes.tracked ? 'zncc_full' : 'lost'),
               failureStage: trackRes.failureStage ?? null,
+              margin: trackRes.margin ?? null,
               status: trackRes.status,
+              barState: resolveBarState(trackRes),
               camDx,
               camDy,
               camTotalDx: backCamTotalDx,
@@ -1303,7 +1337,9 @@ export async function analyzeVideoFrames(video, options) {
           ellipseScore: trackRes.ellipseScore ?? 0,
           trackerMethodUsed: trackRes.trackerMethodUsed || (trackRes.tracked ? 'zncc_full' : 'lost'),
           failureStage: trackRes.failureStage ?? null,
+          margin: trackRes.margin ?? null,
           status: trackRes.status,
+          barState: resolveBarState(trackRes),
           camDx,
           camDy,
           camTotalDx: backCamTotalDx,
@@ -1534,6 +1570,7 @@ export async function analyzeVideoFrames(video, options) {
     poseDiagnostics,
     trackerDiagnostics,
     benchTiming: {
+      trackerEngine,
       decoderType,
       poseDecoderType,
       poseRunningMode: poseEngine?.getStatusInfo?.()?.runningMode || poseRunningMode,
@@ -1580,10 +1617,15 @@ export async function retrackFromCorrectedFrame(video, existingFrames, frameIdx,
 
   const out = existingFrames.map((f) => (f ? { ...f } : f));
   const anchorGray = await readGrayAt(frameIdx);
-  const tracker = new ZNCCTracker({
+  const trackerEngine = options.trackerEngine === 'zncc_v7'
+    ? 'zncc_v7'
+    : (options.trackerEngine === 'multi' ? 'multi' : 'focus');
+  const tracker = createBarbellTracker(trackerEngine, {
     patchRadius: options.patchRadius ?? 18,
     searchRadius: options.searchRadius ?? 42,
     confidenceThreshold: options.confidenceThreshold ?? 0.56,
+    horizontalCorridorRatio: options.requiresRailAxis ? 0.50 : 0.26,
+    plateRadiusHint: Number.isFinite(options.plateRadiusPx) ? options.plateRadiusPx : null,
     hybridMode: options.hybridMode !== undefined ? Boolean(options.hybridMode) : true,
   });
 
@@ -1601,6 +1643,7 @@ export async function retrackFromCorrectedFrame(video, existingFrames, frameIdx,
     confidence: 1.0,
     anchorScore: 1.0,
     status: 'manual_override',
+    barState: 'MANUALLY_CORRECTED',
     trackerMethodUsed: 'manual_override',
     failureStage: null,
   };
@@ -1620,7 +1663,9 @@ export async function retrackFromCorrectedFrame(video, existingFrames, frameIdx,
       ellipseScore: res.ellipseScore ?? 0,
       trackerMethodUsed: res.trackerMethodUsed || (res.tracked ? 'zncc_roi' : 'lost'),
       failureStage: res.failureStage ?? null,
+      margin: res.margin ?? null,
       status: res.status,
+      barState: resolveBarState(res),
     };
   };
 
